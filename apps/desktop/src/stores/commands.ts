@@ -107,16 +107,27 @@ export const useCommandsStore = defineStore("commands", () => {
     groups.value = await backend.commands.library();
   }
 
+  // [custom] 防止多个组件并发调用 load() 时重复执行 seedBuiltins() 导致默认命令双写
+  let inflightLoad: Promise<void> | null = null;
+
   async function load(): Promise<void> {
-    try {
-      groups.value = await backend.commands.library();
-      history.value = await backend.commands.history();
-      failure.value = null;
-      loaded.value = true;
-      await seedBuiltins();
-    } catch (error) {
-      failure.value = asShellError(error, "snippets_open");
+    if (inflightLoad) {
+      return inflightLoad;
     }
+    inflightLoad = (async () => {
+      try {
+        groups.value = await backend.commands.library();
+        history.value = await backend.commands.history();
+        failure.value = null;
+        loaded.value = true;
+        // [custom] 禁止自动注入默认常用命令（避免移动分组后自动重复生成），改由用户点击按钮手动一键添加
+      } catch (error) {
+        failure.value = asShellError(error, "snippets_open");
+      } finally {
+        inflightLoad = null;
+      }
+    })();
+    return inflightLoad;
   }
 
   function edit(snippet: Snippet): void {
@@ -585,6 +596,7 @@ export const useCommandsStore = defineStore("commands", () => {
     slots,
     filled,
     load,
+    seedBuiltins,
     edit,
     startNew,
     closeDraft,

@@ -14,9 +14,11 @@ mod container;
 mod desktop;
 mod files;
 mod host_locations;
+pub mod host_security_custom;
 mod k8s;
 mod keys;
 mod monitor;
+mod monitor_ps_compat;
 pub mod openssh;
 mod policy;
 mod sessions;
@@ -24,6 +26,10 @@ mod snippets;
 mod system;
 mod vmrest;
 mod vmware;
+// [custom] 网络连接关联 Web 访问日志查询模块
+pub mod web_log_custom;
+// [custom] 进程终止、网站日志与远程文件内容搜索模块
+pub mod file_search_custom;
 
 pub use archive::{ARCHIVE_TIMEOUT, archive_name, shell_quote};
 pub use batch::{BatchEvent, DEFAULT_PARALLEL, MAX_HOST_TIMEOUT, MAX_PARALLEL, MIN_HOST_TIMEOUT, classify_command};

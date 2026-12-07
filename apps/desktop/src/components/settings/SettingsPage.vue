@@ -47,6 +47,9 @@ import PolicyAuditPanel from "@/components/settings/PolicyAuditPanel.vue";
 import PolicyMatrixPanel from "@/components/settings/PolicyMatrixPanel.vue";
 import CommandsLibrary from "@/components/settings/CommandsLibrary.vue";
 import McpSettings from "@/components/settings/McpSettings.vue";
+// [custom] 个人定制「其他设置」分区组件与跳转信号
+import OtherCustomSettings from "@/components/settings/OtherCustomSettings.vue";
+import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
 import AiSettings from "@/components/settings/AiSettings.vue";
 import WordsSettings from "@/components/settings/WordsSettings.vue";
 import ShortcutsSettings from "@/components/settings/ShortcutsSettings.vue";
@@ -334,10 +337,37 @@ function hitsIn(id: SettingsCategoryId): number {
   return hits.value.filter((row) => row.category === id).length;
 }
 
+// [custom] 是否选中独立的「其他设置」分类（避免改动上游 SETTINGS_CATEGORIES 引发守卫冲突）
+const customOtherSelected = ref(false);
+const { pendingOpenOtherSettings } = useHostBandwidth();
+
+watch(
+  pendingOpenOtherSettings,
+  (shouldOpen) => {
+    if (shouldOpen) {
+      query.value = "";
+      customOtherSelected.value = true;
+      pendingOpenOtherSettings.value = false;
+    }
+  },
+  { immediate: true },
+);
+
 /** Going to a category is also leaving the search: the two are two answers to "what is drawn". */
 function selectCategory(id: SettingsCategoryId): void {
   query.value = "";
+  customOtherSelected.value = false;
   category.value = id;
+}
+
+/**
+ * [custom] 切换到「其他设置」分类。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function selectCustomOther(): void {
+  query.value = "";
+  customOtherSelected.value = true;
 }
 
 /**
@@ -982,11 +1012,11 @@ function translate(key: string, params?: Record<string, string>): string {
             type="button"
             class="flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-left text-sm transition-colors"
             :class="
-              !searching && category === id
+              !searching && !customOtherSelected && category === id
                 ? 'bg-primary text-primary-foreground shadow-sm'
                 : 'text-muted-foreground hover:bg-muted hover:text-foreground'
             "
-            :aria-current="!searching && category === id ? 'true' : undefined"
+            :aria-current="!searching && !customOtherSelected && category === id ? 'true' : undefined"
             @click="selectCategory(id)"
           >
             <span class="truncate">{{ t(SETTINGS_CATEGORY_LABEL_KEYS[id]) }}</span>
@@ -1009,6 +1039,21 @@ function translate(key: string, params?: Record<string, string>): string {
             <span v-if="searching && hitsIn(id) > 0" class="shrink-0 font-mono text-[11px] opacity-70">
               {{ hitsIn(id) }}
             </span>
+          </button>
+
+          <!-- [custom] 个人定制「其他设置」导航入口 -->
+          <button
+            type="button"
+            class="mt-1 flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border-t border-border/60 px-3 py-2 text-left text-sm transition-colors"
+            :class="
+              !searching && customOtherSelected
+                ? 'bg-primary text-primary-foreground shadow-sm'
+                : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+            "
+            :aria-current="!searching && customOtherSelected ? 'true' : undefined"
+            @click="selectCustomOther()"
+          >
+            <span class="truncate">其他设置</span>
           </button>
         </nav>
 
@@ -1130,7 +1175,10 @@ function translate(key: string, params?: Record<string, string>): string {
                 "where is this setting".
               -->
               <section v-else class="space-y-2">
-                <template v-if="category === 'about'">
+                <!-- [custom] 个人定制「其他设置」面板（会话隐私 / 告警阈值 / 带宽上限与峰值提示） -->
+                <OtherCustomSettings v-if="customOtherSelected" />
+
+                <template v-else-if="category === 'about'">
                   <!-- The build's own facts: a version and a platform are pasted into bug reports. -->
                   <dl v-if="aboutFacts.length > 0" class="space-y-2 select-text">
                     <div

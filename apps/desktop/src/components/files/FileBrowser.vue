@@ -93,6 +93,8 @@ import {
   toggle,
 } from "@/lib/files/selection";
 import { fileAreaMenu, fileEntryMenu } from "@/lib/menu/files";
+// [custom] 文件浏览器右键“搜索内容”跳转辅助
+import { fileContentSearchMenuEntries, setPendingFileSearchTarget } from "@/lib/menu/sessionOpsCustom";
 import { MENU_TITLES } from "@/lib/menu/titles";
 import { matchesShortcut } from "@/lib/shortcuts/binding";
 import { formatShortcutDisplay } from "@/lib/shortcuts/display";
@@ -102,6 +104,8 @@ import { useAppStore } from "@/stores/app";
 import { useCommandsStore } from "@/stores/commands";
 import { useFilesStore } from "@/stores/files";
 import { usePreferencesStore } from "@/stores/preferences";
+// [custom] 查找当前文件浏览器所属会话以跳转文件内容搜索
+import { useSessionsStore } from "@/stores/sessions";
 import { type TerminalTab, useTerminalsStore } from "@/stores/terminals";
 import type { Protocol } from "@/types/generated/protocols";
 import type { TerminalPanelPlacement } from "@/types/app";
@@ -485,6 +489,8 @@ function goTo(path: string): void {
 
 const { t } = useI18n();
 const files = useFilesStore();
+// [custom] 会话列表 store，用于在跳转文件搜索时解析会话实体
+const sessionsStore = useSessionsStore();
 const { openMenu } = useContextMenu();
 const { toast } = useToast();
 const app = useAppStore();
@@ -1578,6 +1584,27 @@ function closeEditor(open: boolean): void {
  * on a row that *is* selected keeps the whole selection, because that is what a menu over several
  * chosen rows means everywhere else.
  */
+/**
+ * [custom] 右键文件或目录后跳转到当前会话的「文件内容搜索」标签页，并自动填入对应路径。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function openContentSearchForPath(targetPath: string): void {
+  const sessionId = browser.value?.sessionId;
+  if (!sessionId) {
+    return;
+  }
+  const matchedTab = terminals.tabs.find((tab) => "session" in tab && tab.session?.id === sessionId);
+  const session =
+    (matchedTab && "session" in matchedTab ? matchedTab.session : undefined) ??
+    sessionsStore.sessions.find((item) => item.id === sessionId);
+  if (!session) {
+    return;
+  }
+  setPendingFileSearchTarget(session.id, targetPath);
+  terminals.openInspect("filesearch", session);
+}
+
 function openEntryMenu(event: MouseEvent, entry: SftpEntry): void {
   forgetSlowClick();
   if (!selection.value.paths.includes(entry.path)) {
@@ -1585,37 +1612,45 @@ function openEntryMenu(event: MouseEvent, entry: SftpEntry): void {
   }
   const entries = chosen.value;
 
+  const baseEntries = fileEntryMenu(
+    entries,
+    {
+      open: enter,
+      download,
+      edit: (target) => {
+        editing.value = target;
+      },
+      rename: startRename,
+      permissions: (target) => {
+        permissions.value = target;
+      },
+      properties: (target) => {
+        properties.value = target;
+      },
+      transferClipboard: rememberClipboard,
+      togglePacked: () => void preferences.setPackedTransfer(!preferences.packedTransfer),
+      remove: startRemove,
+    },
+    {
+      packed: supportsPacked.value && preferences.packedTransfer,
+      supportsSshOnly: supportsPermissions.value,
+      supportsPacked: supportsPacked.value,
+      supportsCopy: supportsCopy.value,
+    },
+  );
+
+  // [custom] 单选文件或目录且为 SSH/SFTP 连接时，追加“搜索内容”右键入口
+  const extraEntries =
+    entries.length === 1 && supportsPermissions.value
+      ? fileContentSearchMenuEntries(entry.path, openContentSearchForPath)
+      : [];
+
   openMenu(
     event,
     entries.length > 1
       ? { key: MENU_TITLES.files, params: { count: String(entries.length) } }
       : { key: MENU_TITLES.file, params: { name: entry.name } },
-    fileEntryMenu(
-      entries,
-      {
-        open: enter,
-        download,
-        edit: (target) => {
-          editing.value = target;
-        },
-        rename: startRename,
-        permissions: (target) => {
-          permissions.value = target;
-        },
-        properties: (target) => {
-          properties.value = target;
-        },
-        transferClipboard: rememberClipboard,
-        togglePacked: () => void preferences.setPackedTransfer(!preferences.packedTransfer),
-        remove: startRemove,
-      },
-      {
-        packed: supportsPacked.value && preferences.packedTransfer,
-        supportsSshOnly: supportsPermissions.value,
-        supportsPacked: supportsPacked.value,
-        supportsCopy: supportsCopy.value,
-      },
-    ),
+    [...baseEntries, ...extraEntries],
   );
 }
 
@@ -1631,27 +1666,28 @@ function openAreaMenu(event: MouseEvent): void {
   if (!current) {
     return;
   }
-  openMenu(
-    event,
-    { key: MENU_TITLES.directory },
-    fileAreaMenu(
-      {
-        path: current.path,
-        packed: supportsPacked.value && preferences.packedTransfer,
-        supportsPacked: supportsPacked.value,
-        clipboard: pasteable.value,
-      },
-      {
-        newFolder: () => startNew("folder"),
-        newFile: () => startNew("file"),
-        upload,
-        uploadClipboard: pasteFiles,
-        paste: () => void pasteClipboard(),
-        refresh: () => void files.navigate(props.handle, current.path),
-        togglePacked: () => void preferences.setPackedTransfer(!preferences.packedTransfer),
-      },
-    ),
+  const baseEntries = fileAreaMenu(
+    {
+      path: current.path,
+      packed: supportsPacked.value && preferences.packedTransfer,
+      supportsPacked: supportsPacked.value,
+      clipboard: pasteable.value,
+    },
+    {
+      newFolder: () => startNew("folder"),
+      newFile: () => startNew("file"),
+      upload,
+      uploadClipboard: pasteFiles,
+      paste: () => void pasteClipboard(),
+      refresh: () => void files.navigate(props.handle, current.path),
+      togglePacked: () => void preferences.setPackedTransfer(!preferences.packedTransfer),
+    },
   );
+  // [custom] 在目录空白处右键也支持快捷跳转搜索当前目录内容
+  const extraEntries = supportsPermissions.value
+    ? fileContentSearchMenuEntries(current.path, openContentSearchForPath)
+    : [];
+  openMenu(event, { key: MENU_TITLES.directory }, [...baseEntries, ...extraEntries]);
 }
 </script>
 

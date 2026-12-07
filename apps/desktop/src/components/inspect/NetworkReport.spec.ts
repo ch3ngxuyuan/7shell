@@ -247,7 +247,7 @@ describe("the socket table", () => {
 
     expect(host.textContent).toContain("0.0.0.0:22");
     const connection = row("192.168.254.1");
-    expect(connection).toEqual(["192.168.254.1", "52344", "ESTAB", "1.4 KB", "560 B"]);
+    expect(connection).toEqual(["192.168.254.1", "内网", "52344", "ESTAB 已建立", "1.4 KB", "560 B"]);
 
     listener.click();
     await nextTick();

@@ -65,7 +65,7 @@ const PS_COLUMNS: &str = "pid=,user=,pcpu=,pmem=,rss=,comm=,args=";
 /// terminal spends somebody else's upload on nothing. Sorting before cutting is what makes the cut
 /// mean "the busiest" rather than "the first ones the kernel listed", which is by process id.
 fn ps_busiest(rows: usize) -> String {
-    format!("ps -eo {PS_COLUMNS} 2>/dev/null | sort -k3 -nr | head -n {rows}")
+    crate::monitor_ps_compat::ps_busiest_command(PS_COLUMNS, rows)
 }
 
 /// How many rows of the table the panel's sample asks the host for.

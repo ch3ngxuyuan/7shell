@@ -8,7 +8,11 @@ mod ai;
 mod clipboard;
 mod close;
 mod commands;
+// [custom] 系统级外部独立窗口创建命令
+mod detached_window;
 mod dropped;
+mod host_security_commands;
+mod ip_geo;
 mod jsonl;
 mod mcp;
 mod mcp_client;
@@ -255,6 +259,29 @@ pub fn run() {
             commands::monitor::monitor_processes,
             commands::monitor::monitor_process_detail,
             commands::monitor::monitor_sockets,
+            ip_geo::geo_lookup_batch,
+            ip_geo::geo_remark_list,
+            ip_geo::geo_remark_set,
+            host_security_commands::host_firewall_status,
+            host_security_commands::host_firewall_toggle,
+            host_security_commands::host_firewall_reload,
+            host_security_commands::host_firewall_open_port,
+            host_security_commands::host_firewall_close_port,
+            host_security_commands::host_blacklist_list,
+            host_security_commands::host_blacklist_ban,
+            host_security_commands::host_blacklist_ban_batch,
+            host_security_commands::host_blacklist_unban,
+            host_security_commands::host_online_users,
+            host_security_commands::host_kick_user,
+            host_security_commands::host_login_history,
+            host_security_commands::host_connection_web_logs,
+            host_security_commands::host_kill_process,
+            host_security_commands::host_web_log_list,
+            host_security_commands::host_web_log_tail,
+            host_security_commands::host_web_log_search,
+            host_security_commands::host_file_content_search,
+            host_security_commands::host_read_file_head,
+            detached_window::window_open_detached,
             commands::files::files_open,
             commands::files::files_open_container,
             commands::files::files_open_pod,

@@ -416,6 +416,50 @@ impl SftpSession {
         String::from_utf8(bytes).map_err(|_| ShellError::file_not_text(Subsystem::Sftp, path))
     }
 
+    /// [custom] 仅流式读取远程大文件的最后 `max_bytes` 字节用于只读预览，避免传输整个大文件。
+    /// @author Silence
+    /// @created 2026-12-07
+    pub async fn read_text_head(&self, path: &str, max_bytes: usize) -> Result<(String, u64), ShellError> {
+        let attributes = self
+            .inner
+            .metadata(path.to_owned())
+            .await
+            .map_err(|error| failure(&error, path))?;
+        let total_size = attributes.size.unwrap_or(0);
+        let offset = total_size.saturating_sub(max_bytes as u64);
+
+        let mut file = self
+            .inner
+            .open(path.to_owned())
+            .await
+            .map_err(|error| failure(&error, path))?;
+        if offset > 0 {
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|error| io_failure(&error, path))?;
+        }
+        let mut buf = Vec::with_capacity(max_bytes.min(256 * 1024));
+        file.take(max_bytes as u64)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|error| io_failure(&error, path))?;
+
+        // 从末尾截取时，起始位置可能正好落在多字节 UTF-8 字符中间，跳过开头的续字节并清理残缺替换符
+        let mut start = 0usize;
+        if offset > 0 {
+            while start < buf.len() && (buf[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+        }
+        let lossy = String::from_utf8_lossy(&buf[start..]);
+        let text = if offset > 0 {
+            lossy.trim_start_matches('\u{FFFD}').to_owned()
+        } else {
+            lossy.into_owned()
+        };
+        Ok((text, total_size.max(buf.len() as u64)))
+    }
+
     /// Writes text to a file, creating it or replacing what was there.
     ///
     /// `create` rather than the channel's own `write`, which opens for writing *only* and therefore

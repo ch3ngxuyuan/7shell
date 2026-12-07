@@ -20,6 +20,8 @@ import {
   ListChecks,
   MonitorCog,
   Network,
+  PanelBottom,
+  PictureInPicture2,
   Plus,
   Settings,
   ShipWheel,
@@ -38,6 +40,8 @@ import { sessionTabTitle } from "@/lib/sessions/reopen";
 import { cn } from "@/lib/utils";
 import { TAB_MAX_WIDTH_PX } from "@/types/app";
 import { protocolSupports } from "@/types/generated/protocols";
+import { openDetachedWindow } from "@/lib/backend/detachedWindow";
+import { floatTab, isTabFloating, toggleFloatTab } from "@/lib/workspace/useFloatingTabs";
 import { useAppStore } from "@/stores/app";
 import { usePreferencesStore } from "@/stores/preferences";
 import {
@@ -165,12 +169,15 @@ const draggable = computed(() => preferences.tabSortMode === "manual");
 /** The tab being dragged, and the one it is over, while a drag is in flight. */
 const dragging = ref<string | null>(null);
 const dragOver = ref<string | null>(null);
+// [custom] 记录拖拽起点，用于检测将标签页拖出标签栏成为独立浮动窗口
+let dragStartPoint = { x: 0, y: 0 };
 
 function onDragStart(event: DragEvent, tab: WorkspaceTab): void {
   if (!draggable.value) {
     return;
   }
   dragging.value = tab.id;
+  dragStartPoint = { x: event.clientX, y: event.clientY };
   event.dataTransfer?.setData("text/plain", tab.id);
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = "move";
@@ -198,7 +205,57 @@ function onDrop(event: DragEvent, tab: WorkspaceTab): void {
   terminals.moveTab(moved, tab.id);
 }
 
-function onDragEnd(): void {
+/**
+ * [custom] 将标签页弹出为系统级外部独立窗口（支持拖出软件外/副屏）；
+ * 若标签类型暂不支持外部窗口或处于非桌面环境，则自动降级为主窗口内浮动窗口。
+ * @author Silence
+ * @created 2026-12-07
+ */
+async function popOutWorkspaceTab(tab: WorkspaceTab, point?: { x: number; y: number }): Promise<void> {
+  if (tab.kind === "terminal" && tab.handle) {
+    const opened = await openDetachedWindow({
+      kind: "terminal",
+      key: tab.handle,
+      title: `终端 · ${tab.session.name}`,
+      params: { handle: tab.handle },
+      width: 980,
+      height: 620,
+    });
+    if (opened) return;
+  } else if (tab.kind === "inspect" && (tab.view === "security" || tab.view === "commands")) {
+    const owner = terminals.terminalTabs.find((item) => item.session.id === tab.session.id && item.handle !== null);
+    const handle = owner?.handle ?? "";
+    const opened = await openDetachedWindow({
+      kind: tab.view,
+      key: `${tab.session.id}-${tab.view}`,
+      title: `${tab.view === "security" ? "安全运维" : "常用命令"} · ${tab.session.host}`,
+      params: { handle },
+      width: 1080,
+      height: 680,
+    });
+    if (opened) return;
+  }
+  if (point) {
+    floatTab(tab.id, point);
+  } else {
+    toggleFloatTab(tab.id);
+  }
+}
+
+function onDragEnd(event: DragEvent): void {
+  // [custom] 若未在标签栏内完成重排且拖出标签栏超过阈值，则自动弹出为独立窗口
+  const tornTabId = dragging.value;
+  if (tornTabId && (event.clientX !== 0 || event.clientY !== 0)) {
+    const movedOut = vertical.value
+      ? Math.abs(event.clientX - dragStartPoint.x) > 60
+      : Math.abs(event.clientY - dragStartPoint.y) > 48;
+    if (movedOut) {
+      const targetTab = terminals.tabs.find((item) => item.id === tornTabId);
+      if (targetTab) {
+        void popOutWorkspaceTab(targetTab, { x: event.clientX, y: event.clientY });
+      }
+    }
+  }
   dragging.value = null;
   dragOver.value = null;
 }
@@ -294,8 +351,26 @@ function tabSystem(tab: WorkspaceTab) {
 /** What a tab says in the strip: which session, or which page. */
 function tabLabel(tab: WorkspaceTab): string {
   switch (tab.kind) {
-    case "inspect":
-      return `${t(inspectTitleKey(tab.view))} · ${tab.session.host}`;
+    case "inspect": {
+      // [custom] 各标签标题显示在会话名称前面（如「网络 · 生产Web (192.168.1.10)」）
+      const hostTag =
+        tab.session.name && tab.session.name !== tab.session.host
+          ? `${tab.session.name} (${tab.session.host})`
+          : tab.session.host;
+      if (tab.view === "security") {
+        return `安全运维 · ${hostTag}`;
+      }
+      if (tab.view === "commands") {
+        return `常用命令 · ${hostTag}`;
+      }
+      if (tab.view === "weblogs") {
+        return `网站日志 · ${hostTag}`;
+      }
+      if (tab.view === "filesearch") {
+        return `文件搜索 · ${hostTag}`;
+      }
+      return `${t(inspectTitleKey(tab.view))} · ${hostTag}`;
+    }
     case "settings":
       return t("settings.title");
     case "batch":
@@ -487,6 +562,15 @@ function openNewTab(): void {
           <List v-else-if="entry.tab.view === 'processes'" :size="12" class="shrink-0" />
           <Network v-else :size="12" class="shrink-0" />
           <span class="truncate" :title="tabLabel(entry.tab)">{{ tabLabel(entry.tab) }}</span>
+        </button>
+        <button
+          type="button"
+          class="grid size-4 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          :title="isTabFloating(entry.tab.id) ? '停靠回标签栏' : '弹出为独立窗口（支持拖出软件外，也可向下拖出标签栏）'"
+          @click.stop="isTabFloating(entry.tab.id) ? toggleFloatTab(entry.tab.id) : popOutWorkspaceTab(entry.tab)"
+        >
+          <PanelBottom v-if="isTabFloating(entry.tab.id)" :size="10" />
+          <PictureInPicture2 v-else :size="10" />
         </button>
         <button
           type="button"

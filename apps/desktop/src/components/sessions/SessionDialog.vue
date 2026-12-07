@@ -39,6 +39,8 @@ import Select, { type SelectOption } from "@/components/ui/Select.vue";
 import { describeShellError } from "@/i18n/errors";
 import { backend } from "@/lib/backend/api";
 import { type ShellError, asShellError } from "@/lib/backend/errors";
+import { formatSize } from "@/lib/files/format";
+import { mbpsToBytesPerSec, useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
 import { useAppStore } from "@/stores/app";
 import {
   useSessionEditorStore,
@@ -443,6 +445,31 @@ function addSelectedHop(): void {
   hopToAdd.value = "";
 }
 
+// [custom] 单台主机独立带宽上限配置（保存在本地配置，不侵入上游 Vault Session Schema）
+const { getBandwidthMbps, setBandwidthMbps } = useHostBandwidth();
+const sessionBandwidthInput = ref<string>("");
+
+const sessionBandwidthPeakHint = computed(() => {
+  const raw = String(sessionBandwidthInput.value ?? "").trim();
+  const mbps = Number(raw);
+  if (!raw || !Number.isFinite(mbps) || mbps <= 0) {
+    return "留空则使用「设置 → 其他设置」中的全局默认带宽";
+  }
+  const bytesPerSec = mbpsToBytesPerSec(mbps);
+  return `理论峰值：${formatSize(bytesPerSec)}/s（约 ${(bytesPerSec / (1024 * 1024)).toFixed(2)} MiB/s）`;
+});
+
+watch(
+  () => [props.open, editor.editing?.id] as const,
+  ([isOpen, id]) => {
+    if (isOpen) {
+      const existing = id ? getBandwidthMbps(id, false) : null;
+      sessionBandwidthInput.value = existing !== null ? String(existing) : "";
+    }
+  },
+  { immediate: true },
+);
+
 async function save(): Promise<void> {
   submitted.value = true;
   problem.value = null;
@@ -452,7 +479,16 @@ async function save(): Promise<void> {
 
   busy.value = true;
   try {
-    await library.save(editor.draft(), editor.secretInput());
+    const draft = editor.draft();
+    await library.save(draft, editor.secretInput());
+    // [custom] 同步保存该主机的独立带宽配置（按 session.id 或 host 键保存）
+    const targetKey =
+      draft.id || library.sessions.find((s) => s.name === draft.name && s.host === draft.host)?.id || draft.host;
+    if (targetKey) {
+      const rawBw = String(sessionBandwidthInput.value ?? "").trim();
+      const parsedBw = Number(rawBw);
+      setBandwidthMbps(targetKey, rawBw && Number.isFinite(parsedBw) && parsedBw > 0 ? parsedBw : null);
+    }
     emit("update:open", false);
   } catch (error) {
     problem.value = asShellError(error, "session_save");
@@ -1239,6 +1275,26 @@ async function forgetKey(): Promise<void> {
             <ContainerSettingsFields v-if="editor.isContainer" :submitted="submitted" />
             <KubernetesSettingsFields v-if="editor.isKubernetes" :submitted="submitted" />
             <VmwareSettingsFields v-if="editor.isVmware" :submitted="submitted" />
+
+            <!-- [custom] 单台主机独立网络带宽上限设置（Mbps） -->
+            <section class="space-y-1.5 rounded-md border border-border/70 bg-muted/20 p-3">
+              <label class="block text-xs font-medium" for="session-custom-bandwidth"
+                >主机网络带宽上限（Mbps，可选）</label
+              >
+              <div class="flex items-center gap-2">
+                <input
+                  id="session-custom-bandwidth"
+                  v-model="sessionBandwidthInput"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="留空则跟随全局默认，例如 10 / 100"
+                  class="w-56 rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs focus:outline-none"
+                />
+                <span class="text-xs text-muted-foreground">Mbps</span>
+              </div>
+              <p class="font-mono text-[11px] text-amber-500">{{ sessionBandwidthPeakHint }}</p>
+            </section>
 
             <p v-if="problemText" class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs">
               <span>{{ problemText.message }}</span>

@@ -28,6 +28,9 @@ export type TerminalSink = (bytes: Uint8Array) => void;
 /** Told when a terminal ends, by handle, so tabs and panes can react. */
 export type TerminalEndListener = (handle: string, reason?: string) => void;
 
+/** [custom] 只读终端输出观察者，用于在不干扰终端渲染的前提下实时提取日志中的 IP。 */
+export type TerminalOutputObserver = (handle: string, bytes: Uint8Array) => void;
+
 /** Output held per handle while no pane claims it. Beyond this the older chunks are dropped. */
 const PENDING_LIMIT_BYTES = 256 * 1024;
 
@@ -36,6 +39,8 @@ const ENDING_MEMORY = 32;
 
 const sinks = new Map<string, TerminalSink>();
 const endListeners = new Set<TerminalEndListener>();
+// [custom] 终端实时输出只读观察者集合
+const outputObservers = new Set<TerminalOutputObserver>();
 const inputResets = new Map<string, () => void>();
 const inputTrackers = new Map<string, { input: (data: string, remember: boolean) => void; answering: () => boolean }>();
 const pending = new Map<string, Uint8Array[]>();
@@ -63,6 +68,7 @@ export function stopTerminalBus(): void {
   started = false;
   sinks.clear();
   endListeners.clear();
+  outputObservers.clear();
   inputResets.clear();
   inputTrackers.clear();
   pending.clear();
@@ -95,6 +101,18 @@ export function onTerminalEnded(listener: TerminalEndListener): () => void {
   endListeners.add(listener);
   return () => {
     endListeners.delete(listener);
+  };
+}
+
+/**
+ * [custom] 注册终端实时输出的只读观察者（用于日志 IP 提取等旁路分析）。
+ * @author Silence
+ * @created 2026-12-07
+ */
+export function onTerminalOutput(observer: TerminalOutputObserver): () => void {
+  outputObservers.add(observer);
+  return () => {
+    outputObservers.delete(observer);
   };
 }
 
@@ -144,6 +162,12 @@ export function endedTerminal(handle: string): { reason?: string } | undefined {
 
 function receive(payload: TerminalData): void {
   const bytes = decodeBase64(payload.base64);
+  // [custom] 旁路通知只读观察者（如实时 IP 提取器）
+  if (outputObservers.size > 0) {
+    for (const observer of Array.from(outputObservers)) {
+      observer(payload.handle, bytes);
+    }
+  }
   const sink = sinks.get(payload.handle);
   if (sink) {
     sink(bytes);

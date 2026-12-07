@@ -256,6 +256,38 @@ impl FileSession {
         }
     }
 
+    /// [custom] 仅读取远程大文件的最后 `max_bytes` 字节，返回 `(text, total_bytes)` 供编辑器只读预览。
+    /// @author Silence
+    /// @created 2026-12-07
+    async fn read_text_head(&self, path: &str, max_bytes: usize) -> Result<(String, u64), ShellError> {
+        match &self.backend {
+            FileBackend::Sftp { sftp, .. } => sftp.read_text_head(path, max_bytes).await,
+            FileBackend::Scp { connection } => {
+                let cmd = format!(
+                    "stat -c '%s' -- {p} 2>/dev/null || echo 0; echo '===TAIL==='; tail -c {max_bytes} -- {p} 2>/dev/null",
+                    p = archive::shell_quote(path)
+                );
+                let out = connection.exec(&cmd, Duration::from_secs(20)).await?;
+                let (size_s, body) = out.stdout.split_once("===TAIL===\n").unwrap_or(("0", &out.stdout));
+                let total = size_s.trim().parse::<u64>().unwrap_or(body.len() as u64);
+                Ok((body.to_string(), total.max(body.len() as u64)))
+            }
+            _ => {
+                let full = self.read_text(path).await?;
+                let total = full.len() as u64;
+                if full.len() <= max_bytes {
+                    Ok((full, total))
+                } else {
+                    let mut start = full.len() - max_bytes;
+                    while start < full.len() && !full.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    Ok((full[start..].to_string(), total))
+                }
+            }
+        }
+    }
+
     async fn write_text(&self, path: &str, text: &str) -> Result<(), ShellError> {
         match &self.backend {
             FileBackend::Sftp { sftp, .. } => sftp.write_text(path, text).await,
@@ -927,6 +959,19 @@ impl Core {
 
     pub async fn read_text_file(&self, handle: &str, path: &str) -> Result<String, ShellError> {
         self.file_session(handle).await?.read_text(path).await
+    }
+
+    /// [custom] 只读加载远程大文件的前 `max_bytes` 字节（上限 2MB），用于编辑器大文件只读预览。
+    /// @author Silence
+    /// @created 2026-12-07
+    pub async fn read_text_file_head(
+        &self,
+        handle: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(String, u64), ShellError> {
+        let capped = max_bytes.clamp(1024, 2 * 1024 * 1024);
+        self.file_session(handle).await?.read_text_head(path, capped).await
     }
 
     pub async fn write_text_file(&self, handle: &str, path: &str, text: &str) -> Result<(), ShellError> {

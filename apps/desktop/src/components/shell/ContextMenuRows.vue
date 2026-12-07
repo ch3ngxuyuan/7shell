@@ -115,7 +115,7 @@ function iconFor(entry: MenuEntry): Component | undefined {
         <component v-else-if="iconFor(entry)" :is="iconFor(entry)" :size="12" />
       </span>
       <span class="min-w-0 flex-1 truncate">{{
-        t(entry.labelKey, entry.kind === "action" ? (entry.params ?? {}) : {})
+        entry.labelText ?? t(entry.labelKey, entry.kind === "action" ? (entry.params ?? {}) : {})
       }}</span>
       <ChevronRight v-if="entry.kind === 'submenu'" :size="11" class="shrink-0 text-muted-foreground" />
       <span

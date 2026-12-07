@@ -29,7 +29,9 @@ import TextEditor from "@/components/ui/TextEditor.vue";
 import { describeShellError } from "@/i18n/errors";
 import { backend } from "@/lib/backend/api";
 import { type ShellError, asShellError } from "@/lib/backend/errors";
-import { baseName } from "@/lib/files/format";
+// [custom] 大文件超限时自动只读加载前 2MB 预览
+import { hostReadFileHead } from "@/lib/backend/hostSecurity";
+import { baseName, formatSize } from "@/lib/files/format";
 import { useFilesStore } from "@/stores/files";
 
 const props = defineProps<{
@@ -43,6 +45,10 @@ const emit = defineEmits<{ "update:open": [value: boolean] }>();
 const { t } = useI18n();
 const files = useFilesStore();
 const text = ref("");
+// [custom] 大文件截断只读预览状态（超过上限时仅加载前 2MB 并锁定只读、禁止保存）
+const readOnlyTruncated = ref(false);
+const truncatedTotalBytes = ref(0);
+const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
 /** What was read, or last written: the buffer is "dirty" when it no longer matches this. */
 const original = ref("");
 const loading = ref(false);
@@ -98,6 +104,8 @@ watch(
     asking.value = false;
     loading.value = true;
     loaded.value = false;
+    readOnlyTruncated.value = false;
+    truncatedTotalBytes.value = 0;
     try {
       const read = await backend.files.readText(handle, path);
       if (!current) {
@@ -107,9 +115,33 @@ watch(
       original.value = read;
       loaded.value = true;
     } catch (error) {
-      if (current) {
-        failure.value = asShellError(error, "files_read_text");
+      if (!current) {
+        return;
       }
+      const shellErr = asShellError(error, "files_read_text");
+      // [custom] 文件超过编辑大小上限（如 FILE-TOO-LARGE / file_too_large）时，自动只读加载最后 2MB 供查看，禁止保存以防截断原文件
+      const normalizedCode = String(shellErr.code ?? "")
+        .toLowerCase()
+        .replace(/-/g, "_");
+      if (normalizedCode.includes("file_too_large") || normalizedCode.includes("too_large")) {
+        try {
+          const preview = await hostReadFileHead(handle, path, MAX_PREVIEW_BYTES);
+          if (!current) return;
+          text.value = preview.content;
+          original.value = preview.content;
+          readOnlyTruncated.value = true;
+          truncatedTotalBytes.value = preview.totalBytes;
+          loaded.value = true;
+          failure.value = null;
+          return;
+        } catch (headErr) {
+          if (current) {
+            failure.value = asShellError(headErr, "host_read_file_head");
+          }
+          return;
+        }
+      }
+      failure.value = shellErr;
     } finally {
       if (current) {
         loading.value = false;
@@ -121,7 +153,7 @@ watch(
 
 /** True when the file was written, so a close that waited on it knows whether it may go. */
 async function save(): Promise<boolean> {
-  if (!loaded.value || loading.value || saving.value) {
+  if (!loaded.value || loading.value || saving.value || readOnlyTruncated.value) {
     return false;
   }
   saving.value = true;
@@ -201,16 +233,25 @@ async function saveAndClose(): Promise<void> {
         <form class="flex min-h-0 flex-col gap-3 px-4 py-4" @submit.prevent="saveAndClose()">
           <p class="shrink-0 font-mono text-[10px] break-all text-muted-foreground">{{ props.path }}</p>
 
+          <!-- [custom] 大文件仅加载最后 2MB 只读预览提示 -->
+          <p
+            v-if="readOnlyTruncated"
+            class="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-500"
+          >
+            文件过大（共 {{ formatSize(truncatedTotalBytes) }}），已仅加载最后 2 MB
+            并切换为<strong>只读模式</strong>（禁止保存以免覆盖截断原文件）。
+          </p>
+
           <div class="relative">
             <TextEditor
               :key="`${props.handle}:${props.path}`"
               v-model="text"
-              :readonly="!loaded"
+              :readonly="!loaded || readOnlyTruncated"
               :busy="saving"
               class="h-[50vh] w-full rounded-md border border-border bg-background font-mono text-xs leading-relaxed"
               :label="t('files.editor.description')"
-              @save="!asking && save()"
-              @submit="!asking && saveAndClose()"
+              @save="!asking && !readOnlyTruncated && save()"
+              @submit="!asking && !readOnlyTruncated && saveAndClose()"
               @cancel="requestClose()"
             />
             <p
@@ -244,6 +285,7 @@ async function saveAndClose(): Promise<void> {
               {{ t("files.cancel") }}
             </button>
             <button
+              v-if="!readOnlyTruncated"
               type="submit"
               class="flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
               :disabled="saving || loading || !loaded"

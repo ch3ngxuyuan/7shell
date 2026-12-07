@@ -234,7 +234,8 @@ export interface FilesTab {
 }
 
 /** The host pages the monitor opens: a closer look at one machine, in a tab of its own. */
-export type InspectView = "system" | "processes" | "network";
+// [custom] 扩展 security（安全运维）、commands（常用命令）、weblogs（网站日志）与 filesearch（文件内容搜索）
+export type InspectView = "system" | "processes" | "network" | "security" | "commands" | "weblogs" | "filesearch";
 
 /**
  * A page about a host rather than a thing connected to it: the system, the processes, the network.

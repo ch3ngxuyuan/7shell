@@ -20,7 +20,20 @@
  * a zero: every section a host did not report says so, in words, because a dash next to a number
  * that means something is exactly the confusion a monitor must not create.
  */
-import { Activity, ArrowDown, ArrowUp, Check, ChevronRight, CircleAlert, Copy, X } from "@lucide/vue";
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  BarChart3,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  Copy,
+  Gauge,
+  SlidersHorizontal,
+  X,
+} from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
@@ -32,8 +45,16 @@ import { formatSize } from "@/lib/files/format";
 import { diskMenu, monitorProcessMenu } from "@/lib/menu/monitor";
 import { MENU_TITLES } from "@/lib/menu/titles";
 import { perSecond, uptime } from "@/lib/monitor/format";
+// [custom] 主机带宽阈值、主硬盘筛选、跳转其他设置信号与网络图表模式（条形图 / 波形图）
+import {
+  mbpsToBytesPerSec,
+  requestOpenOtherSettings,
+  selectPrimaryDisks,
+  useHostBandwidth,
+} from "@/lib/monitor/bandwidthConfig";
 import { memoryUsed, share, swapUsed } from "@/lib/monitor/rates";
 import { TABLE, rowClass } from "@/lib/table";
+import { openTerminalIpExtractor } from "@/lib/terminal/terminalIpExtractor";
 import { useMonitorStore } from "@/stores/monitor";
 import { usePreferencesStore } from "@/stores/preferences";
 import { sessionOf, useTerminalsStore, type InspectView } from "@/stores/terminals";
@@ -107,9 +128,90 @@ const swapText = computed(() =>
 
 const rate = computed(() => monitor.currentRate);
 
+// [custom] 当前主机带宽上限设置（Mbps）、网络图表模式（条形图/波形图）、资源告警阈值与文件系统折叠状态
+const {
+  chartMode: networkChartMode,
+  alertThresholds,
+  disksExpanded,
+  getBandwidthMbps,
+  setBandwidthMbps,
+  toggleChartMode,
+  toggleDisksExpanded,
+} = useHostBandwidth();
+const bandwidthEditorOpen = ref(false);
+const bandwidthInput = ref("");
+
+const currentHostBandwidthKey = computed(() => session.value?.id ?? monitor.target?.host ?? null);
+const currentBandwidthMbps = computed(() => getBandwidthMbps(currentHostBandwidthKey.value));
+const currentBandwidthBytesPerSec = computed(() =>
+  currentBandwidthMbps.value !== null ? mbpsToBytesPerSec(currentBandwidthMbps.value) : null,
+);
+const currentBandwidthExceeded = computed(() => {
+  const limit = currentBandwidthBytesPerSec.value;
+  if (!limit || !rate.value) return false;
+  return rate.value.received > limit || rate.value.transmitted > limit;
+});
+
+/** [custom] 采样窗口内的最大上行与最大下行速率（bytes/s）。 */
+const peakTraffic = computed(() => {
+  let maxTx = 0;
+  let maxRx = 0;
+  for (const pt of monitor.traffic) {
+    if (pt.transmitted > maxTx) maxTx = pt.transmitted;
+    if (pt.received > maxRx) maxRx = pt.received;
+  }
+  return { maxTx, maxRx };
+});
+
+/** [custom] 仅保留每块物理硬盘对应的主分区（1 块硬盘 1 条、2 块硬盘 2 条）。 */
+const primaryDisks = computed(() => selectPrimaryDisks(sample.value?.disks ?? []));
+
+/**
+ * [custom] 计算单个硬盘的使用百分比。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function diskPercent(disk: DiskUsage): number | null {
+  if (!disk.sizeBytes || disk.sizeBytes <= 0) return null;
+  const used = Math.max(0, disk.sizeBytes - disk.availableBytes);
+  return share(used, disk.sizeBytes);
+}
+
+/**
+ * [custom] 打开或关闭当前主机的带宽设置输入框。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function toggleBandwidthEditor(): void {
+  bandwidthEditorOpen.value = !bandwidthEditorOpen.value;
+  if (bandwidthEditorOpen.value) {
+    bandwidthInput.value = currentBandwidthMbps.value !== null ? String(currentBandwidthMbps.value) : "";
+  }
+}
+
+/**
+ * [custom] 保存当前主机的带宽上限（Mbps）。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function saveHostBandwidth(): void {
+  const key = currentHostBandwidthKey.value;
+  if (!key) return;
+  const raw = bandwidthInput.value.trim();
+  if (!raw) {
+    setBandwidthMbps(key, null);
+  } else {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      setBandwidthMbps(key, parsed);
+    }
+  }
+  bandwidthEditorOpen.value = false;
+}
+
 const trafficSeries = computed(() => [
-  { values: monitor.traffic.map((point) => point.received), class: "bg-primary/70" },
-  { values: monitor.traffic.map((point) => point.transmitted), class: "bg-muted-foreground/40" },
+  { values: monitor.traffic.map((point) => point.received), class: "bg-primary/70", stroke: "var(--primary)" },
+  { values: monitor.traffic.map((point) => point.transmitted), class: "bg-muted-foreground/40", stroke: "#22c55e" },
 ]);
 const roundTripSeries = computed(() => [{ values: monitor.roundTrips, class: "bg-primary/50" }]);
 
@@ -306,22 +408,67 @@ function openDiskMenu(event: MouseEvent, disk: DiskUsage): void {
         <div class="flex items-center gap-2" :title="t('monitor.loadHint')">
           <span class="w-10 shrink-0 text-muted-foreground">{{ t("monitor.load") }}</span>
           <span class="min-w-0 flex-1 truncate font-mono">{{ load }}</span>
+          <button
+            type="button"
+            class="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            title="直达「设置 → 其他设置」修改告警阈值与带宽"
+            @click="
+              requestOpenOtherSettings();
+              terminals.openSettings();
+            "
+          >
+            <SlidersHorizontal :size="10" />
+            <span>设置</span>
+          </button>
         </div>
 
         <div class="flex items-center gap-2" :title="t('monitor.cpuHint')">
           <span class="w-10 shrink-0 text-muted-foreground">{{ t("monitor.cpu") }}</span>
           <span class="h-2 min-w-0 flex-1 overflow-hidden rounded-sm bg-muted">
-            <span class="block h-full rounded-sm bg-primary/70" :style="{ width: barWidth(monitor.cpuPercent) }" />
+            <span
+              class="block h-full rounded-sm transition-colors"
+              :class="
+                monitor.cpuPercent !== null && monitor.cpuPercent >= alertThresholds.cpu
+                  ? 'bg-destructive'
+                  : 'bg-primary/70'
+              "
+              :style="{ width: barWidth(monitor.cpuPercent) }"
+            />
           </span>
-          <span class="w-8 shrink-0 text-right font-mono">{{ percent(monitor.cpuPercent) }}</span>
+          <span
+            class="w-8 shrink-0 text-right font-mono"
+            :class="
+              monitor.cpuPercent !== null && monitor.cpuPercent >= alertThresholds.cpu
+                ? 'font-semibold text-destructive'
+                : ''
+            "
+          >
+            {{ percent(monitor.cpuPercent) }}
+          </span>
+          <span class="w-24 shrink-0 truncate text-right font-mono text-muted-foreground">
+            {{ sample?.cores ? `${sample.cores} 核` : "-" }}
+          </span>
         </div>
 
         <div class="flex items-center gap-2">
           <span class="w-10 shrink-0 text-muted-foreground">{{ t("monitor.memory") }}</span>
           <span class="h-2 min-w-0 flex-1 overflow-hidden rounded-sm bg-muted">
-            <span class="block h-full rounded-sm bg-primary/70" :style="{ width: barWidth(memoryPercent) }" />
+            <span
+              class="block h-full rounded-sm transition-colors"
+              :class="
+                memoryPercent !== null && memoryPercent >= alertThresholds.memory ? 'bg-destructive' : 'bg-primary/70'
+              "
+              :style="{ width: barWidth(memoryPercent) }"
+            />
           </span>
-          <span class="w-8 shrink-0 text-right font-mono">{{ percent(memoryPercent) }}</span>
+          <span
+            class="w-8 shrink-0 text-right font-mono"
+            :class="
+              memoryPercent !== null && memoryPercent >= alertThresholds.memory ? 'font-semibold text-destructive' : ''
+            "
+          >
+            {{ percent(memoryPercent) }}
+          </span>
           <span class="w-24 shrink-0 truncate text-right font-mono text-muted-foreground">{{ memoryText }}</span>
         </div>
 
@@ -332,6 +479,32 @@ function openDiskMenu(event: MouseEvent, disk: DiskUsage): void {
           </span>
           <span class="w-8 shrink-0 text-right font-mono">{{ percent(swapPercent) }}</span>
           <span class="w-24 shrink-0 truncate text-right font-mono text-muted-foreground">{{ swapText }}</span>
+        </div>
+
+        <!-- [custom] 交换进度条下方仅展示系统主要硬盘的使用率进度条（每块物理硬盘一条） -->
+        <div
+          v-for="disk in primaryDisks"
+          :key="`bar:${disk.filesystem}:${disk.mountPoint}`"
+          class="flex items-center gap-2"
+          :title="`${disk.mountPoint} (${disk.filesystem})`"
+        >
+          <span class="w-10 shrink-0 truncate font-mono text-muted-foreground">{{ disk.mountPoint }}</span>
+          <span class="h-2 min-w-0 flex-1 overflow-hidden rounded-sm bg-muted">
+            <span
+              class="block h-full rounded-sm transition-colors"
+              :class="(diskPercent(disk) ?? 0) >= alertThresholds.disk ? 'bg-destructive' : 'bg-primary/70'"
+              :style="{ width: barWidth(diskPercent(disk)) }"
+            />
+          </span>
+          <span
+            class="w-8 shrink-0 text-right font-mono"
+            :class="(diskPercent(disk) ?? 0) >= alertThresholds.disk ? 'font-semibold text-destructive' : ''"
+          >
+            {{ percent(diskPercent(disk)) }}
+          </span>
+          <span class="w-24 shrink-0 truncate text-right font-mono text-muted-foreground">
+            {{ formatSize(Math.max(0, disk.sizeBytes - disk.availableBytes)) }} / {{ formatSize(disk.sizeBytes) }}
+          </span>
         </div>
       </section>
 
@@ -402,20 +575,113 @@ function openDiskMenu(event: MouseEvent, disk: DiskUsage): void {
             <ChevronRight :size="11" class="shrink-0 text-muted-foreground" />
           </button>
           <span class="flex-1"></span>
+          <!-- [custom] 切换网络图表模式（条形图 / 波形图）与设置主机带宽上限 -->
+          <button
+            type="button"
+            class="grid size-5 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            :title="networkChartMode === 'wave' ? '切换为条形图' : '切换为波形图'"
+            @click="toggleChartMode()"
+          >
+            <BarChart3 v-if="networkChartMode === 'wave'" :size="11" />
+            <Activity v-else :size="11" />
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-5 shrink-0 items-center gap-0.5 rounded-sm px-1 text-[10px] transition-colors hover:bg-accent"
+            :class="currentBandwidthMbps ? 'text-amber-500' : 'text-muted-foreground hover:text-foreground'"
+            :disabled="currentHostBandwidthKey === null"
+            :title="
+              currentBandwidthMbps
+                ? `当前带宽阈值 ${currentBandwidthMbps} Mbps（点击修改）`
+                : '设置主机带宽上限（显示临界线）'
+            "
+            @click="toggleBandwidthEditor()"
+          >
+            <Gauge :size="11" />
+            <span v-if="currentBandwidthMbps" class="font-mono">{{ currentBandwidthMbps }}M</span>
+          </button>
           <!-- The panel is always about the host it is drawn for, so its picker is always live. -->
           <InterfacePicker :live="monitor.target !== null" />
         </div>
+        <div
+          v-if="bandwidthEditorOpen && currentHostBandwidthKey"
+          class="mb-1.5 flex items-center gap-1 rounded border border-border bg-background/80 px-1.5 py-1 text-[10px]"
+        >
+          <span class="shrink-0 text-muted-foreground">带宽(Mbps)</span>
+          <input
+            v-model="bandwidthInput"
+            type="number"
+            min="1"
+            step="1"
+            placeholder="如 10"
+            class="min-w-0 flex-1 bg-transparent font-mono text-[11px] outline-none"
+            @keydown.enter.prevent="saveHostBandwidth()"
+          />
+          <button
+            type="button"
+            class="rounded bg-primary px-1.5 py-0.5 text-[10px] text-primary-foreground hover:bg-primary/90"
+            @click="saveHostBandwidth()"
+          >
+            保存
+          </button>
+          <button
+            v-if="currentBandwidthMbps !== null"
+            type="button"
+            class="rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent"
+            @click="
+              bandwidthInput = '';
+              saveHostBandwidth();
+            "
+          >
+            清除
+          </button>
+        </div>
         <div class="flex items-center gap-3 font-mono text-[11px]" :title="t('monitor.network.rateHint')">
-          <span class="flex items-center gap-1 text-success">
+          <span
+            class="flex items-center gap-1"
+            :class="
+              currentBandwidthBytesPerSec && rate && rate.transmitted > currentBandwidthBytesPerSec
+                ? 'font-semibold text-destructive'
+                : 'text-success'
+            "
+          >
             <ArrowUp :size="11" class="shrink-0" role="img" :aria-label="t('inspect.network.sent')" />
             {{ rate ? perSecond(rate.transmitted) : "-" }}
           </span>
-          <span class="flex items-center gap-1 text-primary">
+          <span
+            class="flex items-center gap-1"
+            :class="
+              currentBandwidthBytesPerSec && rate && rate.received > currentBandwidthBytesPerSec
+                ? 'font-semibold text-destructive'
+                : 'text-primary'
+            "
+          >
             <ArrowDown :size="11" class="shrink-0" role="img" :aria-label="t('inspect.network.received')" />
             {{ rate ? perSecond(rate.received) : "-" }}
           </span>
+          <span
+            v-if="currentBandwidthExceeded"
+            class="ml-auto rounded bg-destructive/15 px-1 py-0.5 text-[9px] font-semibold text-destructive"
+          >
+            超限
+          </span>
         </div>
-        <MonitorSpark class="mt-1" :series="trafficSeries" :label="trafficLabel" />
+        <div
+          v-if="currentBandwidthMbps !== null"
+          class="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-muted-foreground"
+        >
+          <span>峰值 ↑ {{ perSecond(peakTraffic.maxTx) }}</span>
+          <span>↓ {{ perSecond(peakTraffic.maxRx) }}</span>
+          <span class="ml-auto text-amber-500">上限 {{ perSecond(currentBandwidthBytesPerSec ?? 0) }}</span>
+        </div>
+        <MonitorSpark
+          class="mt-1"
+          :series="trafficSeries"
+          :label="trafficLabel"
+          :mode="networkChartMode"
+          :threshold="currentBandwidthBytesPerSec"
+          :threshold-label="currentBandwidthMbps ? `${currentBandwidthMbps}M` : undefined"
+        />
         <p v-if="sample && sample.network.length === 0" class="mt-1 text-[10px] text-muted-foreground">
           {{ t("monitor.network.empty") }}
         </p>
@@ -435,10 +701,17 @@ function openDiskMenu(event: MouseEvent, disk: DiskUsage): void {
       </section>
 
       <section>
-        <h3 class="mb-1 text-[10px] tracking-wide text-muted-foreground uppercase">
-          {{ t("monitor.disks.title") }}
-        </h3>
-        <table :class="TABLE.panel.table" :aria-label="t('monitor.disks.title')">
+        <button
+          type="button"
+          class="mb-1 flex w-full cursor-pointer items-center gap-1 text-left text-[10px] tracking-wide text-muted-foreground uppercase hover:text-foreground"
+          @click="toggleDisksExpanded()"
+        >
+          <ChevronDown v-if="disksExpanded" :size="11" class="shrink-0" />
+          <ChevronRight v-else :size="11" class="shrink-0" />
+          <span>{{ t("monitor.disks.title") }}</span>
+          <span v-if="sample?.disks.length" class="font-mono text-[10px] opacity-75">({{ sample.disks.length }})</span>
+        </button>
+        <table v-show="disksExpanded" :class="TABLE.panel.table" :aria-label="t('monitor.disks.title')">
           <thead>
             <tr :class="TABLE.panel.headRow">
               <th class="text-left" :class="TABLE.panel.headCell">{{ t("monitor.disks.path") }}</th>
@@ -464,6 +737,37 @@ function openDiskMenu(event: MouseEvent, disk: DiskUsage): void {
             </tr>
           </tbody>
         </table>
+      </section>
+
+      <!-- [custom] 个人运维快捷入口：防火墙/黑名单/登录用户/历史 与 常用命令管理 -->
+      <section class="space-y-1.5 border-t border-border/60 pt-2">
+        <button
+          type="button"
+          class="flex w-full items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-primary/40 hover:bg-accent/40 disabled:cursor-default disabled:opacity-50"
+          :disabled="session === null"
+          @click="open('security')"
+        >
+          <span class="min-w-0 flex-1 truncate">安全运维（防火墙 / 黑名单 / 用户）</span>
+          <ChevronRight :size="11" class="shrink-0 text-muted-foreground" />
+        </button>
+        <button
+          type="button"
+          class="flex w-full items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-primary/40 hover:bg-accent/40 disabled:cursor-default disabled:opacity-50"
+          :disabled="session === null"
+          @click="open('commands')"
+        >
+          <span class="min-w-0 flex-1 truncate">常用命令管理</span>
+          <ChevronRight :size="11" class="shrink-0 text-muted-foreground" />
+        </button>
+        <button
+          type="button"
+          class="flex w-full items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-primary/40 hover:bg-accent/40 disabled:cursor-default disabled:opacity-50"
+          :disabled="monitor.target === null"
+          @click="openTerminalIpExtractor(monitor.target?.handle ?? null)"
+        >
+          <span class="min-w-0 flex-1 truncate">终端实时 IP 提取（tail 日志）</span>
+          <ChevronRight :size="11" class="shrink-0 text-muted-foreground" />
+        </button>
       </section>
     </div>
 

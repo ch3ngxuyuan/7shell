@@ -181,6 +181,9 @@ describe("the process table", () => {
       "copy-name",
       "copy-command",
       "copy-executable",
+      "custom-kill-sep",
+      "custom-kill-term",
+      "custom-kill-force",
     ]);
   });
 });

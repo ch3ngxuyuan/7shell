@@ -18,20 +18,24 @@
  * processes is the reason to open this page at all, and a panel that replaced its own contents
  * would make that two visits.
  */
-import { LoaderCircle, RefreshCw, X } from "@lucide/vue";
+import { LoaderCircle, RefreshCw, Skull, X } from "@lucide/vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
+import ProcessFilterBar from "@/components/inspect/ProcessFilterBar.vue";
 import ColumnResizeHandle from "@/components/ui/ColumnResizeHandle.vue";
 import SortHeader from "@/components/ui/SortHeader.vue";
 import { useColumnWidths } from "@/composables/useColumnWidths";
 import { useContextMenu } from "@/composables/useContextMenu";
 import { describeShellError } from "@/i18n/errors";
+// [custom] 远程终止进程命令
+import { hostKillProcess } from "@/lib/backend/hostSecurity";
 import { NO_CHROME, type ColumnWidth } from "@/lib/columns";
 import { formatSize } from "@/lib/files/format";
 import { environmentMenu, processDetailMenu, processRowMenu } from "@/lib/menu/inspect";
 import { MENU_TITLES } from "@/lib/menu/titles";
 import { UNKNOWN } from "@/lib/monitor/format";
+import { createProcessFilter, filterProcesses } from "@/lib/monitor/inspectFilters";
 import type { ProcessSortKey } from "@/lib/monitor/processes";
 import { type SortDirection, startsDescending } from "@/lib/sort";
 import { TABLE, rowClass } from "@/lib/table";
@@ -95,7 +99,9 @@ function translate(key: string, params?: Record<string, string>): string {
   return params ? t(key, params) : t(key);
 }
 
-const rows = computed(() => monitor.processes);
+// 进程列表搜索过滤条件（按用户名、进程名称、命令行组合过滤）
+const processFilter = ref(createProcessFilter());
+const rows = computed(() => filterProcesses(monitor.processes, processFilter.value));
 
 /** Pressing a heading orders by it, and pressing the one in use turns the table around. */
 function orderBy(key: ProcessSortKey, first: SortDirection): void {
@@ -140,8 +146,139 @@ function cpu(row: (typeof rows.value)[number]): string {
  * a variable would offer the process's own entries, and "Copy command line" under a right-clicked
  * `PATH=` would be answering a question nobody asked.
  */
+// [custom] 进程多选关闭与右键终止二次确认弹窗状态与反馈
+const selectedPids = ref<number[]>([]);
+const pendingKillProcess = ref<
+  | { kind: "single"; process: ProcessSample; force: boolean }
+  | { kind: "batch"; processes: ProcessSample[]; force: boolean }
+  | null
+>(null);
+const killFeedback = ref<string | null>(null);
+
+/** 当前筛选结果中可关闭的进程（排除 PID <= 1）。 */
+const killableRows = computed(() => rows.value.filter((r) => r.sample.pid > 1));
+
+/** 当前筛选出的可关闭进程是否全部被勾选。 */
+const allKillableSelected = computed(
+  () => killableRows.value.length > 0 && killableRows.value.every((r) => selectedPids.value.includes(r.sample.pid)),
+);
+
+/**
+ * [custom] 切换全选 / 取消全选当前筛选出的进程。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function toggleSelectAllProcesses(): void {
+  if (allKillableSelected.value) {
+    const visibleSet = new Set(killableRows.value.map((r) => r.sample.pid));
+    selectedPids.value = selectedPids.value.filter((pid) => !visibleSet.has(pid));
+    return;
+  }
+  const merged = new Set(selectedPids.value);
+  for (const r of killableRows.value) {
+    merged.add(r.sample.pid);
+  }
+  selectedPids.value = Array.from(merged);
+}
+
+/**
+ * [custom] 切换单个进程的勾选状态。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function toggleSelectProcess(pid: number): void {
+  if (pid <= 1) return;
+  if (selectedPids.value.includes(pid)) {
+    selectedPids.value = selectedPids.value.filter((item) => item !== pid);
+  } else {
+    selectedPids.value = [...selectedPids.value, pid];
+  }
+}
+
+/**
+ * [custom] 触发批量终止已勾选进程的二次确认弹框。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function requestBatchKill(force: boolean): void {
+  const pidSet = new Set(selectedPids.value);
+  const targets = rows.value.map((r) => r.sample).filter((s) => pidSet.has(s.pid) && s.pid > 1);
+  if (targets.length === 0) return;
+  pendingKillProcess.value = { kind: "batch", processes: targets, force };
+}
+
+/**
+ * [custom] 二次确认后执行单条或批量远程终止进程，并立即刷新进程列表。
+ * @author Silence
+ * @created 2026-12-07
+ */
+async function confirmKillProcess(): Promise<void> {
+  const handle = monitor.target?.handle;
+  const target = pendingKillProcess.value;
+  pendingKillProcess.value = null;
+  if (!handle || !target) return;
+  try {
+    if (target.kind === "single") {
+      await hostKillProcess(handle, target.process.pid, target.force);
+      selectedPids.value = selectedPids.value.filter((p) => p !== target.process.pid);
+      killFeedback.value = `已发送${target.force ? "强制结束 (SIGKILL)" : "终止 (SIGTERM)"}信号到进程 ${target.process.name} (PID ${target.process.pid})`;
+    } else {
+      let okCount = 0;
+      const failed: number[] = [];
+      for (const proc of target.processes) {
+        try {
+          await hostKillProcess(handle, proc.pid, target.force);
+          okCount += 1;
+        } catch {
+          failed.push(proc.pid);
+        }
+      }
+      selectedPids.value = [];
+      killFeedback.value =
+        failed.length === 0
+          ? `已批量${target.force ? "强制结束" : "终止"} ${okCount} 个进程`
+          : `批量终止完成：成功 ${okCount} 个，失败 ${failed.length} 个（PID: ${failed.join(", ")}）`;
+    }
+    monitor.stopProcesses();
+    monitor.startProcesses();
+  } catch (err) {
+    killFeedback.value = `终止进程失败：${err instanceof Error ? err.message : String(err)}`;
+  }
+  window.setTimeout(() => {
+    killFeedback.value = null;
+  }, 4000);
+}
+
 function openRowMenu(event: MouseEvent, process: ProcessSample): void {
-  openMenu(event, { key: MENU_TITLES.process }, processRowMenu(process, { open }));
+  openMenu(event, { key: MENU_TITLES.process }, [
+    ...processRowMenu(process, { open }),
+    // [custom] 进程右键终止菜单项
+    { kind: "separator", id: "custom-kill-sep" },
+    {
+      kind: "action",
+      id: "custom-kill-term",
+      labelKey: "",
+      labelText: "终止进程 (SIGTERM)",
+      icon: Skull,
+      danger: true,
+      disabled: process.pid <= 1,
+      run: () => {
+        pendingKillProcess.value = { kind: "single", process, force: false };
+      },
+    },
+    {
+      kind: "action",
+      id: "custom-kill-force",
+      labelKey: "",
+      labelText: "强制结束进程 (kill -9)",
+      icon: Skull,
+      danger: true,
+      disabled: process.pid <= 1,
+      run: () => {
+        pendingKillProcess.value = { kind: "single", process, force: true };
+      },
+    },
+  ]);
 }
 
 function openDetailMenu(event: MouseEvent): void {
@@ -175,16 +312,20 @@ onBeforeUnmount(() => {
 
 // A process that has gone cannot be the one the panel below is about: its tab is dropped rather
 // than left showing the last thing it said under a name that is no longer running.
-watch(rows, (current) => {
-  const alive = new Set(current.map((row) => row.sample.pid));
-  // Walking the list while closing tabs in it is safe here because closing assigns a new array
-  // rather than removing from this one: the loop is over the array it started with.
-  for (const entry of opened.value) {
-    if (!alive.has(entry.pid)) {
-      close(entry.pid);
+// 监听真实进程列表而非过滤结果，避免搜索过滤时误关闭已打开的进程详情标签
+watch(
+  () => monitor.processes,
+  (current) => {
+    const alive = new Set(current.map((row) => row.sample.pid));
+    // Walking the list while closing tabs in it is safe here because closing assigns a new array
+    // rather than removing from this one: the loop is over the array it started with.
+    for (const entry of opened.value) {
+      if (!alive.has(entry.pid)) {
+        close(entry.pid);
+      }
     }
-  }
-});
+  },
+);
 </script>
 
 <template>
@@ -199,6 +340,39 @@ watch(rows, (current) => {
       </span>
     </p>
 
+    <ProcessFilterBar v-model="processFilter" :total="monitor.processes.length" :matched="rows.length" />
+
+    <!-- [custom] 进程多选批量关闭操作栏 -->
+    <div
+      v-if="selectedPids.length > 0"
+      class="mb-1.5 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-destructive/35 bg-destructive/10 px-3 py-1.5 text-xs"
+    >
+      <span class="font-medium text-destructive">已勾选 {{ selectedPids.length }} 个进程</span>
+      <button
+        type="button"
+        class="inline-flex cursor-pointer items-center gap-1 rounded border border-destructive/40 bg-background px-2.5 py-0.5 text-xs text-destructive hover:bg-destructive/15"
+        @click="requestBatchKill(false)"
+      >
+        <Skull :size="11" />
+        批量终止 (SIGTERM)
+      </button>
+      <button
+        type="button"
+        class="inline-flex cursor-pointer items-center gap-1 rounded bg-destructive px-2.5 py-0.5 text-xs text-destructive-foreground hover:bg-destructive/90"
+        @click="requestBatchKill(true)"
+      >
+        <Skull :size="11" />
+        批量强制结束 (kill -9)
+      </button>
+      <button
+        type="button"
+        class="ml-auto cursor-pointer rounded border border-border bg-background px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+        @click="selectedPids = []"
+      >
+        取消选择
+      </button>
+    </div>
+
     <div class="min-h-0 flex-1 overflow-auto">
       <table
         ref="columnsLine"
@@ -210,6 +384,14 @@ watch(rows, (current) => {
           <tr :class="TABLE.page.headRow">
             <th class="relative w-[var(--col-pid)] text-center" :class="TABLE.page.headCell">
               <span class="flex items-center justify-center gap-1">
+                <input
+                  type="checkbox"
+                  class="size-3 cursor-pointer accent-primary"
+                  :checked="allKillableSelected"
+                  :disabled="killableRows.length === 0"
+                  title="全选 / 取消全选可关闭进程"
+                  @change="toggleSelectAllProcesses()"
+                />
                 PID
                 <LoaderCircle v-if="monitor.readingProcesses" :size="10" class="animate-spin" />
               </span>
@@ -319,7 +501,19 @@ watch(rows, (current) => {
             @keydown.enter.prevent="open(row.sample.pid, row.sample.name)"
             @keydown.space.prevent="open(row.sample.pid, row.sample.name)"
           >
-            <td class="text-right font-mono" :class="TABLE.page.cell">{{ row.sample.pid }}</td>
+            <td class="text-right font-mono" :class="TABLE.page.cell">
+              <span class="inline-flex items-center gap-1.5">
+                <input
+                  v-if="row.sample.pid > 1"
+                  type="checkbox"
+                  class="size-3 cursor-pointer accent-primary"
+                  :checked="selectedPids.includes(row.sample.pid)"
+                  @click.stop
+                  @change="toggleSelectProcess(row.sample.pid)"
+                />
+                <span>{{ row.sample.pid }}</span>
+              </span>
+            </td>
             <td class="truncate font-mono" :class="TABLE.page.cell">{{ row.sample.user }}</td>
             <td class="text-right font-mono" :class="TABLE.page.cell">{{ formatSize(row.sample.residentBytes) }}</td>
             <td class="text-right font-mono" :class="TABLE.page.cell">{{ cpu(row) }}</td>
@@ -449,5 +643,74 @@ watch(rows, (current) => {
         </div>
       </div>
     </section>
+
+    <!-- [custom] 终止进程操作反馈与二次确认弹框 -->
+    <p v-if="killFeedback" class="mt-1 shrink-0 rounded-md border border-primary/30 bg-primary/10 px-3 py-1 text-xs">
+      {{ killFeedback }}
+    </p>
+    <Teleport to="body">
+      <div
+        v-if="pendingKillProcess"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+        @click.self="pendingKillProcess = null"
+      >
+        <div class="w-full max-w-md rounded-lg border border-border bg-card p-4 shadow-2xl">
+          <div class="mb-2 flex items-center gap-2 text-sm font-semibold text-destructive">
+            <Skull :size="16" />
+            <span>
+              {{
+                pendingKillProcess.kind === "single"
+                  ? pendingKillProcess.force
+                    ? "确认强制结束进程 (kill -9)"
+                    : "确认终止进程 (SIGTERM)"
+                  : pendingKillProcess.force
+                    ? `确认批量强制结束 ${pendingKillProcess.processes.length} 个进程 (kill -9)`
+                    : `确认批量终止 ${pendingKillProcess.processes.length} 个进程 (SIGTERM)`
+              }}
+            </span>
+          </div>
+          <div v-if="pendingKillProcess.kind === 'single'" class="mb-3 space-y-1 rounded bg-muted/40 p-2.5 text-xs">
+            <div>
+              <span class="text-muted-foreground">进程名：</span
+              ><span class="font-mono font-semibold">{{ pendingKillProcess.process.name }}</span>
+            </div>
+            <div>
+              <span class="text-muted-foreground">PID / 用户：</span
+              ><span class="font-mono"
+                >{{ pendingKillProcess.process.pid }} / {{ pendingKillProcess.process.user }}</span
+              >
+            </div>
+            <div class="break-all">
+              <span class="text-muted-foreground">命令行：</span
+              ><span class="font-mono text-[11px]">{{ pendingKillProcess.process.command || "-" }}</span>
+            </div>
+          </div>
+          <div v-else class="mb-3 max-h-36 space-y-1 overflow-auto rounded bg-muted/40 p-2.5 font-mono text-[11px]">
+            <div v-for="proc in pendingKillProcess.processes" :key="proc.pid" class="truncate">
+              PID {{ proc.pid }} · {{ proc.name }} ({{ proc.user }})
+            </div>
+          </div>
+          <p class="mb-4 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-500">
+            警告：终止关键系统进程或数据库进程可能导致服务中断或数据丢失，请仔细确认。
+          </p>
+          <div class="flex justify-end gap-2">
+            <button
+              type="button"
+              class="cursor-pointer rounded-md border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+              @click="pendingKillProcess = null"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="cursor-pointer rounded-md bg-destructive px-3 py-1.5 text-xs font-medium text-destructive-foreground hover:bg-destructive/90"
+              @click="confirmKillProcess"
+            >
+              {{ pendingKillProcess.force ? "确认强制结束" : "确认终止" }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

@@ -80,6 +80,11 @@ import { isTextEntry } from "@/lib/menu/editable";
 import { connectionMark } from "@/lib/sessions/marks";
 import { systemLabel, systemMark } from "@/lib/system/icons";
 import { groupMenu, sessionEndpoint, sessionMenu, tunnelMenu } from "@/lib/menu/sessions";
+// [custom] 会话右键运维快捷菜单与终端实时 IP 提取入口
+import { sessionOpsMenu } from "@/lib/menu/sessionOpsCustom";
+import { openTerminalIpExtractor } from "@/lib/terminal/terminalIpExtractor";
+// [custom] 会话列表隐藏主机用户与 IP 开关
+import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
 import { MENU_TITLES } from "@/lib/menu/titles";
 import type { MenuEntry } from "@/lib/menu/types";
 import { dropAt } from "@/lib/sessions/drag";
@@ -213,6 +218,8 @@ const hasTunnels = computed(
 function translate(key: string, params?: Record<string, string>): string {
   return params ? t(key, params) : t(key);
 }
+
+const { hideSessionEndpoint } = useHostBandwidth();
 
 function endpoint(session: Session): string {
   return sessionEndpoint(session, t);
@@ -765,10 +772,8 @@ function markOf(key: string): string | null {
  * terminal, and the file manager is a tab of its own rather than the shell's panel.
  */
 function openSessionMenu(event: MouseEvent, session: Session): void {
-  openMenu(
-    event,
-    { key: MENU_TITLES.session },
-    sessionMenu(session, library.groups, {
+  openMenu(event, { key: MENU_TITLES.session }, [
+    ...sessionMenu(session, library.groups, {
       open: (target) => void openFromMenu(target),
       // The entry that says "one more" outright: no question, because the choice was the entry.
       openTerminal: (target) => void terminals.open(target),
@@ -781,7 +786,45 @@ function openSessionMenu(event: MouseEvent, session: Session): void {
         void library.placeSession(target.id, groupId === undefined ? { kind: "root" } : { kind: "group", id: groupId }),
       newGroup: (target) => void newGroupForSession(target),
     }),
-  );
+    // [custom] 会话右键菜单追加运维快捷入口（进程 / 网络 / 安全 / 命令 / 网站日志 / 文件搜索 / IP 提取 / 关闭会话窗口）
+    ...sessionOpsMenu(session, {
+      openTabCount: terminals.tabs.filter((tab) => "session" in tab && tab.session.id === session.id).length,
+      openNonTerminalCount: terminals.tabs.filter(
+        (tab) => tab.kind !== "terminal" && "session" in tab && tab.session.id === session.id,
+      ).length,
+      openInspect: async (target, view) => {
+        const existing = terminals.terminalTabs.find((tab) => tab.session.id === target.id && tab.handle !== null);
+        if (!existing) {
+          await terminals.open(target);
+        }
+        terminals.openInspect(view, target);
+      },
+      openIpExtractor: async (target) => {
+        let owner = terminals.terminalTabs.find((tab) => tab.session.id === target.id && tab.handle !== null);
+        if (!owner) {
+          await terminals.open(target);
+          owner = terminals.terminalTabs.find((tab) => tab.session.id === target.id && tab.handle !== null);
+        }
+        openTerminalIpExtractor(owner?.handle ?? null);
+      },
+      closeOtherWindows: (target) => {
+        const toClose = terminals.tabs
+          .filter((tab) => tab.kind !== "terminal" && "session" in tab && tab.session.id === target.id)
+          .map((tab) => tab.id);
+        for (const id of toClose) {
+          terminals.closeTab(id);
+        }
+      },
+      closeAllWindows: (target) => {
+        const toClose = terminals.tabs
+          .filter((tab) => "session" in tab && tab.session.id === target.id)
+          .map((tab) => tab.id);
+        for (const id of toClose) {
+          terminals.closeTab(id);
+        }
+      },
+    }),
+  ]);
 }
 
 /**
@@ -1371,7 +1414,7 @@ function openTunnelMenu(event: MouseEvent, tunnel: OpenTunnel): void {
                           { name: row.session.name },
                         )
                       "
-                      @click="terminals.goTo(row.session)"
+                      @dblclick="terminals.goTo(row.session)"
                     >
                       <!--
                         A connection kind that has a mark of its own draws it first: a Docker session
@@ -1398,9 +1441,11 @@ function openTunnelMenu(event: MouseEvent, tunnel: OpenTunnel): void {
                       <Terminal v-else :size="13" class="shrink-0 text-muted-foreground" />
                       <span class="min-w-0 flex-1">
                         <span class="block truncate text-sm">{{ row.session.name }}</span>
-                        <span class="block truncate font-mono text-[10px] text-muted-foreground">{{
-                          endpoint(row.session)
-                        }}</span>
+                        <span
+                          v-if="!hideSessionEndpoint"
+                          class="block truncate font-mono text-[10px] text-muted-foreground"
+                          >{{ endpoint(row.session) }}</span
+                        >
                       </span>
                     </button>
 

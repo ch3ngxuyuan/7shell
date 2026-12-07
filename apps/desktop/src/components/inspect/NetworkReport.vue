@@ -17,19 +17,48 @@
  * 3. **Nothing is invented for a column the host did not answer.** A tool that reports no byte
  *    counters leaves both traffic columns as dashes, and `netstat` is that tool.
  */
-import { X } from "@lucide/vue";
+import {
+  Ban,
+  ExternalLink,
+  Globe,
+  Maximize2,
+  Minimize2,
+  PanelBottom,
+  Pencil,
+  PictureInPicture2,
+  ShieldCheck,
+  X,
+} from "@lucide/vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
+import ConnectionFilterBar from "@/components/inspect/ConnectionFilterBar.vue";
+import ConnectionWebLogModal from "@/components/inspect/ConnectionWebLogModal.vue";
+import IpRemarkModal from "@/components/inspect/IpRemarkModal.vue";
+import NetworkFilterBar from "@/components/inspect/NetworkFilterBar.vue";
 import SortHeader from "@/components/ui/SortHeader.vue";
 import { useContextMenu } from "@/composables/useContextMenu";
 import { describeShellError } from "@/i18n/errors";
+import { openDetachedWindow } from "@/lib/backend/detachedWindow";
+import { hostBlacklistBan, hostBlacklistList, hostBlacklistUnban } from "@/lib/backend/hostSecurity";
 import { formatSize } from "@/lib/files/format";
 import { connectionMenu, listenerMenu } from "@/lib/menu/inspect";
 import { MENU_TITLES } from "@/lib/menu/titles";
 import { UNKNOWN } from "@/lib/monitor/format";
 import { type SortDirection, startsDescending } from "@/lib/sort";
 import { TABLE, rowClass } from "@/lib/table";
+import {
+  collectConnectionStates,
+  collectProtocols,
+  createConnectionFilter,
+  createListenerFilter,
+  describeSocketState,
+  filterConnections,
+  filterListeners,
+} from "@/lib/monitor/inspectFilters";
+import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
+import { useIpGeo } from "@/lib/monitor/ipGeo";
+import { useConnectionPanelLayout } from "@/lib/monitor/useConnectionPanelLayout";
 import { type ListenerSort, connectionsFor, listenerRows, sortListeners } from "@/lib/monitor/sockets";
 import { useMonitorStore } from "@/stores/monitor";
 import type { SocketRow } from "@/types/monitor";
@@ -41,20 +70,151 @@ const props = defineProps<{
   active: boolean;
 }>();
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const monitor = useMonitorStore();
 const { openMenu } = useContextMenu();
+const { lookup: lookupIpGeo, locationOf, remarkOf, hasRemark, setRemark, geoStatus } = useIpGeo();
+const { highlightBlacklistedIpRed } = useHostBandwidth();
+// [custom] 连接表 IP 手动备注弹窗、Web 请求追踪弹窗、黑名单状态与拉黑/解封二次确认弹窗
+const remarkTargetIp = ref<string | null>(null);
+const webLogTargetIp = ref<string | null>(null);
+const banFeedback = ref<string | null>(null);
+const blacklistedIps = ref<Set<string>>(new Set());
+const pendingIpAction = ref<{ ip: string; mode: "ban" | "unban" } | null>(null);
+
+/**
+ * 判断连接对端 IP 是否已在当前主机防火墙黑名单中。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function isIpBlacklisted(ip: string): boolean {
+  const normalized = ip.trim().replace(/^::ffff:/i, "");
+  return normalized.length > 0 && blacklistedIps.value.has(normalized);
+}
+
+/**
+ * 同步当前主机防火墙黑名单列表，用于在连接表中标记已拉黑图标。
+ * @author Silence
+ * @created 2026-12-07
+ */
+async function syncBlacklist(): Promise<void> {
+  const handle = monitor.target?.handle;
+  if (!handle) {
+    blacklistedIps.value = new Set();
+    return;
+  }
+  try {
+    const snap = await hostBlacklistList(handle);
+    blacklistedIps.value = new Set(snap.entries.map((e) => e.ip.trim().replace(/^::ffff:/i, "")));
+  } catch {
+    // 忽略无防火墙或权限不足时的查询异常
+  }
+}
+
+watch(
+  () => [props.active, monitor.target?.handle] as const,
+  ([active, handle]) => {
+    if (active && handle) {
+      void syncBlacklist();
+    }
+  },
+  { immediate: true },
+);
+
+/**
+ * 保存或清除当前连接 IP 的手动归属地备注。
+ * @author Silence
+ * @created 2026-12-07
+ */
+async function saveIpRemark(ip: string, remark: string): Promise<void> {
+  await setRemark(ip, remark);
+  remarkTargetIp.value = null;
+}
+
+/**
+ * 打开拉黑或解封指定 IP 的二次确认弹框。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function requestIpBlacklistAction(ip: string, mode: "ban" | "unban"): void {
+  if (!ip.trim()) return;
+  pendingIpAction.value = { ip: ip.trim(), mode };
+}
+
+/**
+ * 二次确认后执行防火墙拉黑或解封，并同步更新当前黑名单状态集合。
+ * @author Silence
+ * @created 2026-12-07
+ */
+async function confirmIpBlacklistAction(): Promise<void> {
+  const handle = monitor.target?.handle;
+  const action = pendingIpAction.value;
+  pendingIpAction.value = null;
+  if (!handle || !action) {
+    return;
+  }
+  try {
+    const snap =
+      action.mode === "ban" ? await hostBlacklistBan(handle, action.ip) : await hostBlacklistUnban(handle, action.ip);
+    blacklistedIps.value = new Set(snap.entries.map((e) => e.ip.trim().replace(/^::ffff:/i, "")));
+    banFeedback.value =
+      action.mode === "ban" ? `已将 ${action.ip} 加入防火墙黑名单` : `已从防火墙黑名单解封 ${action.ip}`;
+  } catch (error) {
+    banFeedback.value =
+      (action.mode === "ban" ? "拉黑失败：" : "解封失败：") + (error instanceof Error ? error.message : String(error));
+  }
+  window.setTimeout(() => {
+    banFeedback.value = null;
+  }, 4000);
+}
+
+// 归属地列标题与离线库状态提示文案（轻量本地化，避免改动上游 inspect.json）
+const geoLabels = computed(() =>
+  String(locale.value).toLowerCase().startsWith("zh")
+    ? {
+        location: "归属地",
+        missingHint: "未检测到离线 IP 库",
+        missingTitle: (dir: string) =>
+          `请将 ip2region.xdb 和/或 GeoLite2-City.mmdb 放入目录：${dir || "配置目录/geoip"}（放入后自动生效）`,
+      }
+    : {
+        location: "Location",
+        missingHint: "No offline GeoIP DB",
+        missingTitle: (dir: string) =>
+          `Place ip2region.xdb and/or GeoLite2-City.mmdb into: ${dir || "<config>/geoip"} (auto-reloaded)`,
+      },
+);
 
 /** Which socket the table underneath is about. Held here: it is a view of this page, not state. */
 const picked = ref<SocketRow | null>(null);
 const sort = ref<ListenerSort>("port");
 const descending = ref(false);
+// [custom] 连接板块高度拖拽、页内最大化与独立浮动窗口控制
+const reportRootRef = ref<HTMLElement | null>(null);
+const {
+  mode: panelMode,
+  dockedStyle,
+  floatingStyle,
+  startResizeDocked,
+  resetDockedHeight,
+  startDragFloating,
+  toggleMaximize,
+  toggleFloating,
+} = useConnectionPanelLayout(reportRootRef);
 
-const rows = computed(() =>
+// 监听端口过滤条件与对应连接过滤条件
+const listenerFilter = ref(createListenerFilter());
+const connectionFilter = ref(createConnectionFilter());
+
+const allRows = computed(() =>
   sortListeners(props.live ? listenerRows(monitor.sockets) : [], sort.value, descending.value),
 );
+const protocols = computed(() => collectProtocols(allRows.value));
+const rows = computed(() => filterListeners(allRows.value, listenerFilter.value));
 
-const connections = computed(() => (picked.value ? connectionsFor(monitor.sockets, picked.value) : []));
+const allConnections = computed(() => (picked.value ? connectionsFor(monitor.sockets, picked.value) : []));
+const connectionStates = computed(() => collectConnectionStates(allConnections.value));
+const connections = computed(() => filterConnections(allConnections.value, connectionFilter.value, locationOf));
 
 const failure = computed(() => (monitor.socketFailure ? describeShellError(translate, monitor.socketFailure) : null));
 
@@ -67,12 +227,9 @@ function bytes(value: number | null): string {
 }
 
 function sameSocket(left: SocketRow | null, right: SocketRow): boolean {
+  // [custom] 按 protocol + address + port 匹配，避免 nginx 等多 worker 进程轮询时 PID 波动导致连接板块误关
   return (
-    left !== null &&
-    left.protocol === right.protocol &&
-    left.address === right.address &&
-    left.port === right.port &&
-    left.pid === right.pid
+    left !== null && left.protocol === right.protocol && left.address === right.address && left.port === right.port
   );
 }
 
@@ -132,21 +289,44 @@ onBeforeUnmount(() => {
 
 // A port that is no longer there cannot be the one the table underneath is about. Dropping the
 // selection is better than drawing an empty table under a port that has gone.
-watch(rows, (current) => {
-  if (picked.value && !current.some((row) => sameSocket(picked.value, row.socket))) {
-    picked.value = null;
-  }
-});
+// 连接列表变化时按增量缓存批量查询对端 IP 归属地
+watch(
+  connections,
+  (current) => {
+    if (current.length > 0) {
+      void lookupIpGeo(current.map((item) => item.peerAddress));
+    }
+  },
+  { immediate: true },
+);
+
+// [custom] 仅在切换主机时重置选中的连接板块，避免轮询抖动或进程重载时自动关闭用户正在查看的连接列表
+watch(
+  () => monitor.target?.sessionId ?? null,
+  (next, prev) => {
+    if (prev !== null && next !== prev) {
+      picked.value = null;
+    }
+  },
+);
 </script>
 
 <template>
-  <div class="flex min-h-0 flex-1 flex-col gap-2">
+  <div ref="reportRootRef" class="flex min-h-0 flex-1 flex-col gap-2">
     <p v-if="failure" class="shrink-0 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2">
       <span class="text-xs">{{ failure.message }}</span>
       <span class="mt-0.5 block font-mono text-[10px] text-muted-foreground">{{ failure.code }}</span>
     </p>
 
-    <div class="min-h-0 flex-1 overflow-auto">
+    <NetworkFilterBar
+      v-if="!(picked && panelMode === 'maximized')"
+      v-model="listenerFilter"
+      :protocols="protocols"
+      :total="allRows.length"
+      :matched="rows.length"
+    />
+
+    <div v-if="!(picked && panelMode === 'maximized')" class="min-h-0 flex-1 overflow-auto">
       <table :class="TABLE.page.table" :aria-label="t('inspect.network.listeners')">
         <thead :class="TABLE.page.head">
           <tr :class="TABLE.page.headRow">
@@ -219,24 +399,102 @@ watch(rows, (current) => {
       </table>
     </div>
 
+    <!-- [custom] 底部停靠模式下的水平拖拽分隔条：按住上下拖高/拖低连接板块，双击恢复 50% -->
+    <div
+      v-if="picked && panelMode === 'docked'"
+      role="separator"
+      aria-orientation="horizontal"
+      title="上下拖拽调整连接面板高度（双击恢复默认）"
+      class="group flex h-2 shrink-0 cursor-row-resize items-center justify-center"
+      @mousedown="startResizeDocked"
+      @dblclick="resetDockedHeight"
+    >
+      <span class="h-0.5 w-12 rounded-full bg-border transition-colors group-hover:bg-primary/70" />
+    </div>
+
     <!--
       The connections of the port above, in the shape the page uses for the sockets themselves:
       a strip naming what the table is about, then the table. The strip is what closes it, because
       a table that appeared under a row without saying which row would be a table nobody trusts.
     -->
-    <section v-if="picked" class="flex min-h-0 flex-1 flex-col border-t border-border pt-1">
+    <section
+      v-if="picked"
+      :class="
+        panelMode === 'floating'
+          ? 'fixed z-40 flex min-h-60 min-w-96 resize flex-col overflow-hidden rounded-lg border border-border bg-background p-2.5 shadow-2xl'
+          : panelMode === 'maximized'
+            ? 'flex min-h-0 flex-1 flex-col'
+            : 'flex min-h-0 shrink-0 flex-col border-t border-border pt-1'
+      "
+      :style="panelMode === 'floating' ? floatingStyle : dockedStyle"
+    >
       <!--
         The strip naming what the table below is about: a chip, the process holding it, and the way
         out. Chrome rather than the reading — the address and the process are on the row above, which
         is where they are taken from.
       -->
-      <div class="flex shrink-0 items-center gap-2 pb-1 cursor-default select-none">
+      <div
+        class="flex shrink-0 items-center gap-2 pb-1 cursor-default select-none"
+        :class="panelMode === 'floating' ? 'cursor-move' : ''"
+        @mousedown="startDragFloating"
+      >
         <span class="rounded-t-md border border-b-0 border-border bg-card/40 px-2 py-1 font-mono text-[11px]">
           {{ picked.address }}:{{ picked.port }}
         </span>
         <span class="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
           {{ picked.process || UNKNOWN }} · {{ t("inspect.network.connections") }}
         </span>
+        <span
+          v-if="geoStatus.loaded && !geoStatus.hasXdb && !geoStatus.hasMmdb"
+          class="shrink-0 text-[10px] text-muted-foreground/80"
+          :title="geoLabels.missingTitle(geoStatus.geoipDir)"
+        >
+          {{ geoLabels.missingHint }}
+        </span>
+        <button
+          type="button"
+          class="grid size-5 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          title="弹出到软件外部独立窗口（可拖至副屏）"
+          @click="
+            picked &&
+            monitor.target?.handle &&
+            openDetachedWindow({
+              kind: 'connections',
+              key: `${monitor.target.handle}-${picked.protocol}-${picked.port}`,
+              title: `${picked.address || '*'}:${picked.port} 连接 · ${monitor.target.host}`,
+              params: {
+                handle: monitor.target.handle,
+                protocol: picked.protocol,
+                address: picked.address,
+                port: picked.port,
+                process: picked.process ?? '',
+                pid: picked.pid ?? '',
+              },
+              width: 960,
+              height: 560,
+            })
+          "
+        >
+          <ExternalLink :size="11" />
+        </button>
+        <button
+          type="button"
+          class="grid size-5 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          :title="panelMode === 'floating' ? '停靠回底部面板' : '弹出为独立浮动窗口'"
+          @click="toggleFloating"
+        >
+          <PanelBottom v-if="panelMode === 'floating'" :size="11" />
+          <PictureInPicture2 v-else :size="11" />
+        </button>
+        <button
+          type="button"
+          class="grid size-5 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          :title="panelMode === 'maximized' ? '还原分屏' : '最大化连接面板'"
+          @click="toggleMaximize"
+        >
+          <Minimize2 v-if="panelMode === 'maximized'" :size="11" />
+          <Maximize2 v-else :size="11" />
+        </button>
         <button
           type="button"
           class="grid size-5 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
@@ -248,11 +506,26 @@ watch(rows, (current) => {
         </button>
       </div>
 
+      <ConnectionFilterBar
+        v-model="connectionFilter"
+        :states="connectionStates"
+        :total="allConnections.length"
+        :matched="connections.length"
+      />
+
+      <p
+        v-if="banFeedback"
+        class="mb-1 shrink-0 rounded-md border border-primary/30 bg-primary/10 px-2.5 py-1 text-[11px]"
+      >
+        {{ banFeedback }}
+      </p>
+
       <div class="min-h-0 flex-1 overflow-auto">
         <table :class="TABLE.page.table" :aria-label="t('inspect.network.connections')">
           <thead :class="TABLE.page.head">
             <tr :class="TABLE.page.headRow">
-              <th class="text-left" :class="TABLE.page.headCell">{{ t("inspect.network.peer") }}</th>
+              <th class="w-40 text-left" :class="TABLE.page.headCell">{{ t("inspect.network.peer") }}</th>
+              <th class="text-left" :class="TABLE.page.headCell">{{ geoLabels.location }}</th>
               <th class="w-24 text-right" :class="TABLE.page.headCell">{{ t("inspect.network.port") }}</th>
               <th class="w-28 text-left" :class="TABLE.page.headCell">{{ t("inspect.network.state") }}</th>
               <th class="w-24 text-right" :class="TABLE.page.headCell">{{ t("inspect.network.sent") }}</th>
@@ -266,20 +539,174 @@ watch(rows, (current) => {
               :class="rowClass('page')"
               @contextmenu="openConnectionMenu($event, connection)"
             >
-              <td class="truncate font-mono" :class="TABLE.page.cell">{{ connection.peerAddress }}</td>
+              <td
+                class="truncate font-mono"
+                :class="[
+                  TABLE.page.cell,
+                  highlightBlacklistedIpRed && isIpBlacklisted(connection.peerAddress)
+                    ? 'font-semibold text-destructive'
+                    : '',
+                ]"
+              >
+                {{ connection.peerAddress }}
+              </td>
+              <td
+                class="truncate"
+                :class="TABLE.page.cell"
+                :title="`${locationOf(connection.peerAddress)}（点击备注归属地）`"
+              >
+                <span class="inline-flex max-w-full items-center gap-1">
+                  <button
+                    type="button"
+                    class="min-w-0 cursor-pointer truncate text-left hover:underline"
+                    :class="hasRemark(connection.peerAddress) ? 'font-medium text-primary' : 'text-muted-foreground'"
+                    @click.stop="remarkTargetIp = connection.peerAddress"
+                  >
+                    {{ locationOf(connection.peerAddress) }}
+                  </button>
+                  <button
+                    type="button"
+                    class="shrink-0 cursor-pointer text-muted-foreground/60 hover:text-foreground"
+                    title="备注归属地 / IP 段"
+                    @click.stop="remarkTargetIp = connection.peerAddress"
+                  >
+                    <Pencil :size="10" />
+                  </button>
+                  <button
+                    v-if="
+                      connection.peerAddress &&
+                      connection.peerAddress !== '127.0.0.1' &&
+                      connection.peerAddress !== '::1'
+                    "
+                    type="button"
+                    class="shrink-0 cursor-pointer text-sky-500/75 hover:text-sky-500"
+                    title="查看该 IP 近期 Web 访问站点、接口与 UA"
+                    @click.stop="webLogTargetIp = connection.peerAddress"
+                  >
+                    <Globe :size="10" />
+                  </button>
+                  <button
+                    v-if="
+                      connection.peerAddress &&
+                      connection.peerAddress !== '127.0.0.1' &&
+                      connection.peerAddress !== '::1' &&
+                      isIpBlacklisted(connection.peerAddress)
+                    "
+                    type="button"
+                    class="shrink-0 cursor-pointer text-emerald-500 hover:text-amber-500"
+                    title="该 IP 已拉黑（点击可解封）"
+                    @click.stop="requestIpBlacklistAction(connection.peerAddress, 'unban')"
+                  >
+                    <ShieldCheck :size="11" />
+                  </button>
+                  <button
+                    v-else-if="
+                      connection.peerAddress &&
+                      connection.peerAddress !== '127.0.0.1' &&
+                      connection.peerAddress !== '::1'
+                    "
+                    type="button"
+                    class="shrink-0 cursor-pointer text-destructive/70 hover:text-destructive"
+                    title="拉黑该 IP"
+                    @click.stop="requestIpBlacklistAction(connection.peerAddress, 'ban')"
+                  >
+                    <Ban :size="10" />
+                  </button>
+                </span>
+              </td>
               <td class="text-right font-mono" :class="TABLE.page.cell">{{ connection.peerPort }}</td>
-              <td class="truncate font-mono text-muted-foreground" :class="TABLE.page.cell">
+              <td
+                class="truncate font-mono text-muted-foreground"
+                :class="TABLE.page.cell"
+                :title="describeSocketState(connection.state).detail"
+              >
                 {{ connection.state || UNKNOWN }}
+                <span v-if="describeSocketState(connection.state).short" class="ml-1 font-sans text-[10px] opacity-75">
+                  {{ describeSocketState(connection.state).short }}
+                </span>
               </td>
               <td class="text-right font-mono" :class="TABLE.page.cell">{{ bytes(connection.sentBytes) }}</td>
               <td class="text-right font-mono" :class="TABLE.page.cell">{{ bytes(connection.receivedBytes) }}</td>
             </tr>
             <tr v-if="connections.length === 0">
-              <td colspan="5" :class="TABLE.page.emptyCell">{{ t("inspect.network.connectionsEmpty") }}</td>
+              <td colspan="6" :class="TABLE.page.emptyCell">{{ t("inspect.network.connectionsEmpty") }}</td>
             </tr>
           </tbody>
         </table>
       </div>
     </section>
+
+    <!-- [custom] IP 归属地手动备注弹窗 -->
+    <IpRemarkModal
+      :ip="remarkTargetIp"
+      :current-remark="remarkTargetIp ? remarkOf(remarkTargetIp) : ''"
+      :current-location="remarkTargetIp ? locationOf(remarkTargetIp) : ''"
+      @close="remarkTargetIp = null"
+      @save="saveIpRemark"
+    />
+
+    <!-- [custom] 连接 IP 近期 Web 访问日志追踪弹窗 -->
+    <ConnectionWebLogModal
+      :handle="monitor.target?.handle ?? null"
+      :ip="webLogTargetIp"
+      :pid="picked?.pid ?? null"
+      :process-name="picked?.process ?? ''"
+      :location="webLogTargetIp ? locationOf(webLogTargetIp) : ''"
+      @close="webLogTargetIp = null"
+    />
+
+    <!-- [custom] 连接 IP 拉黑 / 解封二次确认弹框 -->
+    <Teleport to="body">
+      <div
+        v-if="pendingIpAction"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+        @click.self="pendingIpAction = null"
+      >
+        <div class="w-full max-w-md rounded-lg border border-border bg-card p-4 shadow-2xl">
+          <div
+            class="mb-2 flex items-center gap-2 text-sm font-semibold"
+            :class="pendingIpAction.mode === 'ban' ? 'text-destructive' : 'text-amber-500'"
+          >
+            <Ban v-if="pendingIpAction.mode === 'ban'" :size="15" />
+            <ShieldCheck v-else :size="15" />
+            <span>{{ pendingIpAction.mode === "ban" ? "确认拉黑该 IP" : "确认解封该 IP" }}</span>
+          </div>
+          <p class="mb-2 text-xs leading-relaxed text-foreground">
+            {{ pendingIpAction.mode === "ban" ? "确定将远程 IP" : "确定从防火墙黑名单解封 IP" }}
+            <code class="mx-1 rounded bg-muted px-1.5 py-0.5 font-mono font-semibold">{{ pendingIpAction.ip }}</code>
+            （{{ locationOf(pendingIpAction.ip) }}）{{
+              pendingIpAction.mode === "ban" ? "加入防火墙黑名单吗？" : "吗？"
+            }}
+          </p>
+          <p
+            v-if="pendingIpAction.mode === 'ban'"
+            class="mb-4 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-500"
+          >
+            注意：请确认不要误封自己当前的 SSH 登录出口 IP。
+          </p>
+          <div class="flex justify-end gap-2">
+            <button
+              type="button"
+              class="cursor-pointer rounded-md border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+              @click="pendingIpAction = null"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium"
+              :class="
+                pendingIpAction.mode === 'ban'
+                  ? 'bg-destructive text-destructive-foreground hover:bg-destructive/90'
+                  : 'bg-primary text-primary-foreground hover:bg-primary/90'
+              "
+              @click="confirmIpBlacklistAction"
+            >
+              {{ pendingIpAction.mode === "ban" ? "确认拉黑" : "确认解封" }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

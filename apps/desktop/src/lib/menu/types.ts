@@ -19,6 +19,8 @@ export interface MenuAction {
   /** Stable within its list, so a test can name the entry it means. */
   readonly id: string;
   readonly labelKey: string;
+  /** [custom] 可选直出文案，存在时优先于 i18n labelKey 显示。 */
+  readonly labelText?: string;
   readonly params?: Readonly<Record<string, string>>;
   readonly icon?: Component;
   /**
@@ -64,6 +66,8 @@ export interface MenuSubmenu {
   readonly kind: "submenu";
   readonly id: string;
   readonly labelKey: string;
+  /** [custom] 可选直出文案，存在时优先于 i18n labelKey 显示。 */
+  readonly labelText?: string;
   readonly icon?: Component;
   readonly entries: readonly MenuLeaf[];
 }
