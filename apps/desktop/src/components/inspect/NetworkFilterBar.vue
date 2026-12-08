@@ -12,6 +12,7 @@ import { Search, X } from "@lucide/vue";
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 
+import Select, { type SelectOption } from "@/components/ui/Select.vue";
 import { createListenerFilter, hasListenerFilter, type ListenerFilter } from "@/lib/monitor/inspectFilters";
 
 const props = defineProps<{
@@ -110,15 +111,17 @@ function clearAll(): void {
       />
     </div>
 
-    <select
-      :value="modelValue.protocol"
+    <Select
+      :model-value="modelValue.protocol"
+      :options="[
+        { value: '', label: labels.protocol },
+        ...protocolOptions.map((p): SelectOption => ({ value: p, label: p })),
+      ]"
+      size="compact"
       :aria-label="labels.protocolAria"
-      class="rounded-md border border-border bg-background px-2 py-1 font-mono text-xs focus:outline-none"
-      @change="updateField('protocol', ($event.target as HTMLSelectElement).value)"
-    >
-      <option value="">{{ labels.protocol }}</option>
-      <option v-for="protocol in protocolOptions" :key="protocol" :value="protocol">{{ protocol }}</option>
-    </select>
+      trigger-class="h-[26px] min-w-24 font-mono text-xs"
+      @update:model-value="updateField('protocol', $event)"
+    />
 
     <span v-if="active" class="font-mono text-[11px] text-muted-foreground">{{ matched }} / {{ total }}</span>
 

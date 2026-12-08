@@ -4,7 +4,7 @@
  * hosts outside its layout tree, so splitting or moving a pane cannot discard the screen's history.
  */
 import { CircleAlert, PanelBottom, RotateCw, X } from "@lucide/vue";
-import { computed, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
 import BatchPanel from "@/components/batch/BatchPanel.vue";
@@ -25,9 +25,13 @@ import TabStrip from "@/components/workspace/TabStrip.vue";
 import TerminalIpExtractorWindow from "@/components/terminal/TerminalIpExtractorWindow.vue";
 import TerminalWorkspace from "@/components/workspace/TerminalWorkspace.vue";
 import { describeShellError } from "@/i18n/errors";
+import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
+import { restoreExtractorSnapshot, useTerminalIpExtractor } from "@/lib/terminal/terminalIpExtractor";
 import { cn } from "@/lib/utils";
+import { type ReattachPayload, onReattachRequest } from "@/lib/workspace/detachedDockChannel";
 import {
   dockTab,
+  floatTab,
   floatingTabStyle,
   focusFloatingTab,
   isTabFloating,
@@ -41,6 +45,131 @@ import type { TerminalPanelPlacement } from "@/types/app";
 const { t } = useI18n();
 const preferences = usePreferencesStore();
 const terminals = useTerminalsStore();
+// [custom] 常用命令固定到底部停靠面板状态与拖拽高度
+const { commandsDockedBottom, setCommandsDockedBottom, hideSessionEndpoint } = useHostBandwidth();
+const ipExtractor = useTerminalIpExtractor();
+const dockedCommandsHeight = ref(280);
+let commandsResizeState: { startY: number; originH: number } | null = null;
+let stopReattachListener: (() => void) | null = null;
+
+/**
+ * [custom] 接收外部独立窗口发送的“返回主窗口（标签 / 悬浮 / 底部停靠）”指令并无缝还原视图。
+ * @author Silence
+ * @created 2026-12-08
+ */
+async function handleExternalReattach(payload: ReattachPayload): Promise<void> {
+  const resolveSession = () => {
+    if (payload.handle) {
+      const byHandle = terminals.terminalTabs.find((t) => t.handle === payload.handle);
+      if (byHandle) return byHandle.session;
+    }
+    if (payload.sessionId) {
+      const byId = terminals.terminalTabs.find((t) => t.session.id === payload.sessionId);
+      if (byId) return byId.session;
+    }
+    return terminals.terminalTabs[0]?.session ?? null;
+  };
+
+  if (payload.kind === "ip-extractor") {
+    restoreExtractorSnapshot();
+    ipExtractor.dockedBottom.value = payload.target === "bottom";
+    ipExtractor.open(payload.handle || null);
+    return;
+  }
+
+  if (payload.kind === "commands") {
+    if (payload.target === "bottom") {
+      setCommandsDockedBottom(true);
+      return;
+    }
+    const targetSession = resolveSession();
+    if (targetSession) {
+      terminals.openInspect("commands", targetSession);
+      if (payload.target === "float" && terminals.activeTabId) {
+        floatTab(terminals.activeTabId);
+      }
+    }
+    return;
+  }
+
+  if (payload.kind === "files" && payload.handle) {
+    const tabId = await terminals.reattachFilesFromExternal(
+      payload.handle,
+      payload.sessionId ?? "",
+      payload.path ?? "",
+      payload.target === "bottom" ? "bottom" : "tab",
+    );
+    if (payload.target === "float" && tabId) {
+      floatTab(tabId);
+    }
+    return;
+  }
+
+  if (payload.kind === "terminal" && payload.handle) {
+    const tabId = terminals.reattachTerminalFromExternal(payload.handle);
+    if (payload.target === "float" && tabId) {
+      floatTab(tabId);
+    }
+    return;
+  }
+
+  if (payload.kind === "security") {
+    const targetSession = resolveSession();
+    if (targetSession) {
+      terminals.openInspect("security", targetSession);
+      if (payload.target === "float" && terminals.activeTabId) {
+        floatTab(terminals.activeTabId);
+      }
+    }
+    return;
+  }
+
+  if (payload.kind === "connections" || payload.kind === "web-logs") {
+    const targetSession = resolveSession();
+    if (targetSession) {
+      terminals.openInspect("network", targetSession);
+    }
+  }
+}
+
+onMounted(() => {
+  stopReattachListener = onReattachRequest((payload) => {
+    void handleExternalReattach(payload);
+  });
+});
+
+/**
+ * [custom] 拖拽底部固定常用命令面板顶部手柄调整高度。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function startResizeDockedCommands(event: MouseEvent): void {
+  event.preventDefault();
+  commandsResizeState = { startY: event.clientY, originH: dockedCommandsHeight.value };
+  window.addEventListener("mousemove", onResizeDockedCommandsMove);
+  window.addEventListener("mouseup", onResizeDockedCommandsEnd);
+}
+
+function onResizeDockedCommandsMove(event: MouseEvent): void {
+  if (!commandsResizeState) return;
+  const delta = commandsResizeState.startY - event.clientY;
+  dockedCommandsHeight.value = Math.min(
+    Math.max(180, commandsResizeState.originH + delta),
+    Math.max(260, window.innerHeight - 140),
+  );
+}
+
+function onResizeDockedCommandsEnd(): void {
+  commandsResizeState = null;
+  window.removeEventListener("mousemove", onResizeDockedCommandsMove);
+  window.removeEventListener("mouseup", onResizeDockedCommandsEnd);
+}
+
+onBeforeUnmount(() => {
+  onResizeDockedCommandsEnd();
+  stopReattachListener?.();
+  stopReattachListener = null;
+});
 const pages = computed(() => terminals.tabs.filter((tab) => tab.kind !== "terminal"));
 const vertical = computed(() => preferences.tabPlacement === "left" || preferences.tabPlacement === "right");
 const stripInWorkspace = computed(() => preferences.tabPlacement !== "titleBar");
@@ -85,8 +214,9 @@ const floatingTerminalTab = computed(() => terminals.terminalTabs.find((tab) => 
  */
 function floatingTitle(tab: WorkspaceTab): string {
   if (tab.kind === "inspect") {
-    const hostTag =
-      tab.session.name && tab.session.name !== tab.session.host
+    const hostTag = hideSessionEndpoint.value
+      ? tab.session.name || "主机"
+      : tab.session.name && tab.session.name !== tab.session.host
         ? `${tab.session.name} (${tab.session.host})`
         : tab.session.host;
     if (tab.view === "security") return `安全运维 · ${hostTag}`;
@@ -250,6 +380,35 @@ function floatingTitle(tab: WorkspaceTab): string {
       <KubernetesPane v-else-if="tab.kind === 'kubernetes'" :tab="tab" :active="tab.id === terminals.activeTabId" />
       <VmwarePane v-else-if="tab.kind === 'vmware'" :tab="tab" :active="tab.id === terminals.activeTabId" />
     </div>
+
+    <!-- [custom] 常用命令底部固定停靠面板 -->
+    <section
+      v-if="commandsDockedBottom"
+      class="order-3 flex shrink-0 flex-col overflow-hidden border-t border-border bg-card"
+      :style="{ height: `${dockedCommandsHeight}px` }"
+    >
+      <div
+        class="h-1.5 shrink-0 cursor-ns-resize bg-transparent transition-colors hover:bg-primary/40"
+        title="上下拖拽调整底部常用命令面板高度"
+        @mousedown="startResizeDockedCommands"
+      />
+      <header
+        class="flex shrink-0 items-center justify-between border-b border-border bg-muted/40 px-3 py-1 text-xs select-none"
+      >
+        <span class="font-medium">常用命令（已固定到底部）</span>
+        <button
+          type="button"
+          class="grid size-5 cursor-pointer place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+          title="关闭底部固定常用命令"
+          @click="setCommandsDockedBottom(false)"
+        >
+          <X :size="12" />
+        </button>
+      </header>
+      <div class="flex min-h-0 flex-1 flex-col overflow-hidden p-2">
+        <CustomCommandsPage docked />
+      </div>
+    </section>
 
     <!-- [custom] 终端实时日志 IP 提取与归属地悬浮窗 -->
     <TerminalIpExtractorWindow />

@@ -11,7 +11,10 @@
 import {
   Ban,
   Copy,
+  Database,
+  Download,
   ExternalLink,
+  Globe,
   PanelBottom,
   Pause,
   Pencil,
@@ -26,6 +29,7 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import IpRemarkModal from "@/components/inspect/IpRemarkModal.vue";
+import Select, { type SelectOption } from "@/components/ui/Select.vue";
 import { openDetachedWindow } from "@/lib/backend/detachedWindow";
 import {
   hostBlacklistBan,
@@ -33,7 +37,13 @@ import {
   hostBlacklistList,
   hostBlacklistUnban,
 } from "@/lib/backend/hostSecurity";
-import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
+import {
+  type GeoLocalDetailResult,
+  geoExportTextFile,
+  geoLookupAllLocal,
+  geoOpenExternalUrl,
+} from "@/lib/backend/ipGeo";
+import { buildIpLookupUrl, useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
 import { useIpGeo } from "@/lib/monitor/ipGeo";
 import { TABLE, rowClass } from "@/lib/table";
 import {
@@ -58,6 +68,7 @@ const terminals = useTerminalsStore();
 const {
   visible,
   paused,
+  dockedBottom,
   excludePrivate,
   listenAllTerminals,
   targetHandle,
@@ -70,8 +81,18 @@ const {
 const { locationOf, remarkOf, hasRemark, setRemark } = useIpGeo();
 const { highlightBlacklistedIpRed } = useHostBandwidth();
 
+// 本地 3 库详细查询弹框状态
+const localGeoModal = ref<GeoLocalDetailResult | null>(null);
+const localGeoLoading = ref(false);
+
 const keyword = ref("");
-const sortBy = ref<"count" | "recent">("recent");
+const excludeKeyword = ref("");
+const sortBy = ref<"count" | "recent" | "ip">("recent");
+const SORT_OPTIONS: readonly SelectOption[] = [
+  { value: "recent", label: "按最近出现" },
+  { value: "count", label: "按出现次数" },
+  { value: "ip", label: "按 IP 排序" },
+];
 const remarkTargetIp = ref<string | null>(null);
 const feedbackText = ref<string | null>(null);
 const blacklistedIps = ref<Set<string>>(new Set());
@@ -85,8 +106,7 @@ const pendingIpAction = ref<
 // 右键菜单状态
 const rowMenu = ref<{ x: number; y: number; row: ExtractedIpRecord } | null>(null);
 
-// --- 窗口形态：悬浮 vs 停靠底部 ---
-const dockedBottom = ref(false);
+// --- 窗口形态：悬浮 vs 停靠底部（dockedBottom 由全局单例维护，支持外部窗口一键停靠回底部） ---
 const dockedHeight = ref(280);
 const posX = ref(Math.max(24, window.innerWidth - 760));
 const posY = ref(Math.max(48, window.innerHeight - 460));
@@ -163,26 +183,72 @@ watch(
   { immediate: true },
 );
 
-/** 经过排除内网、关键词搜索与排序后的展示列表。 */
+/**
+ * 将 IP 字符串转为可自然排序的比较值（IPv4 按 32 位数值升序，IPv6 排在 IPv4 后按字典序）。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function compareIpAddress(a: string, b: string): number {
+  const parseV4 = (ip: string): number | null => {
+    const parts = ip.split(".");
+    if (parts.length !== 4) return null;
+    let num = 0;
+    for (const part of parts) {
+      const n = Number(part);
+      if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+      num = num * 256 + n;
+    }
+    return num >>> 0;
+  };
+  const na = parseV4(a);
+  const nb = parseV4(b);
+  if (na !== null && nb !== null) {
+    return na - nb;
+  }
+  if (na !== null) return -1;
+  if (nb !== null) return 1;
+  return a.localeCompare(b);
+}
+
+/** 经过排除内网、包含/排除关键词搜索与排序后的展示列表。 */
 const displayedRecords = computed<readonly ExtractedIpRecord[]>(() => {
   const q = keyword.value.trim().toLowerCase();
+  const excludeTerms = excludeKeyword.value
+    .split(/[\s,|，]+/)
+    .map((term) => term.trim().toLowerCase())
+    .filter((term) => term.length > 0);
   const filtered = records.value.filter((item) => {
     if (excludePrivate.value && item.isPrivate) {
       return false;
     }
-    if (!q) return true;
     const loc = locationOf(item.ip).toLowerCase();
-    return (
-      item.ip.toLowerCase().includes(q) ||
-      loc.includes(q) ||
-      item.lastPath.toLowerCase().includes(q) ||
-      item.lastUserAgent.toLowerCase().includes(q)
-    );
+    const ipLower = item.ip.toLowerCase();
+    const pathLower = item.lastPath.toLowerCase();
+    const uaLower = item.lastUserAgent.toLowerCase();
+    const lineLower = item.lastLine.toLowerCase();
+    if (excludeTerms.length > 0) {
+      const excluded = excludeTerms.some(
+        (term) =>
+          ipLower.includes(term) ||
+          loc.includes(term) ||
+          pathLower.includes(term) ||
+          uaLower.includes(term) ||
+          lineLower.includes(term),
+      );
+      if (excluded) {
+        return false;
+      }
+    }
+    if (!q) return true;
+    return ipLower.includes(q) || loc.includes(q) || pathLower.includes(q) || uaLower.includes(q);
   });
 
   return [...filtered].sort((a, b) => {
     if (sortBy.value === "count") {
       return b.count - a.count || b.lastSeenMs - a.lastSeenMs;
+    }
+    if (sortBy.value === "ip") {
+      return compareIpAddress(a.ip, b.ip) || b.lastSeenMs - a.lastSeenMs;
     }
     return b.lastSeenMs - a.lastSeenMs || b.count - a.count;
   });
@@ -336,8 +402,8 @@ function onDockResizeEnd(): void {
  */
 function openRowMenu(event: MouseEvent, row: ExtractedIpRecord): void {
   event.preventDefault();
-  const menuW = 190;
-  const menuH = 160;
+  const menuW = 220;
+  const menuH = 310;
   const x = Math.min(event.clientX, Math.max(8, window.innerWidth - menuW - 8));
   const y = Math.min(event.clientY, Math.max(8, window.innerHeight - menuH - 8));
   rowMenu.value = { x, y, row };
@@ -345,6 +411,17 @@ function openRowMenu(event: MouseEvent, row: ExtractedIpRecord): void {
 
 function closeRowMenu(): void {
   rowMenu.value = null;
+}
+
+/**
+ * 格式化单条记录的请求摘要文本（优先 HTTP 方法+路径+状态码，否则原始日志行）。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function formatRowRequest(row: ExtractedIpRecord): string {
+  return row.lastPath
+    ? `${row.lastMethod} ${row.lastPath}${row.lastStatus ? ` (${row.lastStatus})` : ""}`.trim()
+    : row.lastLine;
 }
 
 /**
@@ -356,10 +433,146 @@ async function copyText(text: string, label: string): Promise<void> {
   closeRowMenu();
   try {
     await navigator.clipboard.writeText(text);
-    flashFeedback(`已复制${label}：${text}`);
+    const preview = text.length > 80 ? `${text.slice(0, 80)}...` : text;
+    flashFeedback(`已复制${label}：${preview}`);
   } catch {
     flashFeedback("复制到剪贴板失败");
   }
+}
+
+/**
+ * 复制单条记录的最近请求内容（有 HTTP 请求信息时复制方法+路径+状态，否则复制原始日志行）。
+ * @author Silence
+ * @created 2026-12-07
+ */
+async function copyRowRequest(row: ExtractedIpRecord): Promise<void> {
+  const reqText = formatRowRequest(row);
+  if (!reqText) {
+    closeRowMenu();
+    flashFeedback("该记录暂无可复制的请求内容");
+    return;
+  }
+  await copyText(reqText, "请求");
+}
+
+/**
+ * 使用系统默认浏览器打开在「其他设置」中配置的在线 IP 查询页（默认 ip138）。
+ * @author Silence
+ * @created 2026-12-08
+ */
+async function openOnlineGeoInBrowser(ip: string): Promise<void> {
+  closeRowMenu();
+  const url = buildIpLookupUrl(ip);
+  try {
+    await geoOpenExternalUrl(url);
+    flashFeedback(`已在默认浏览器打开在线查询：${url}`);
+  } catch (err) {
+    flashFeedback(`打开浏览器失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * 右键查询本地 3 个 IP 数据库（ip2region.xdb / GeoLite2 mmdb / qqwry.dat）并弹框展示各自结果。
+ * @author Silence
+ * @created 2026-12-08
+ */
+async function queryRowLocalDbs(ip: string): Promise<void> {
+  closeRowMenu();
+  localGeoLoading.value = true;
+  try {
+    localGeoModal.value = await geoLookupAllLocal(ip);
+  } catch (err) {
+    flashFeedback(`本地数据库查询失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    localGeoLoading.value = false;
+  }
+}
+
+/**
+ * 批量复制已勾选的 IP（支持仅 IP / IP+归属地 / IP+归属地+请求），按当前列表展示顺序排列。
+ * @author Silence
+ * @created 2026-12-08
+ */
+async function copySelectedIps(mode: "ip" | "ip-loc" | "ip-loc-req"): Promise<void> {
+  if (selectedIps.value.length === 0) return;
+  const selectedSet = new Set(selectedIps.value);
+  const recordByIp = new Map(records.value.map((r) => [r.ip, r]));
+  const ordered: ExtractedIpRecord[] = [];
+  for (const row of displayedRecords.value) {
+    if (selectedSet.has(row.ip)) {
+      ordered.push(row);
+      selectedSet.delete(row.ip);
+    }
+  }
+  for (const ip of selectedSet) {
+    const rec = recordByIp.get(ip);
+    if (rec) ordered.push(rec);
+  }
+  const lines = ordered.map((row) => {
+    if (mode === "ip") return row.ip;
+    if (mode === "ip-loc") return `${row.ip} ${locationOf(row.ip)}`;
+    const req = formatRowRequest(row);
+    return `${row.ip} ${locationOf(row.ip)}${req ? ` ${req}` : ""}`;
+  });
+  const label = mode === "ip" ? " IP" : mode === "ip-loc" ? " IP + 归属地" : " IP + 归属地 + 请求";
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    flashFeedback(`已批量复制 ${ordered.length} 条${label}`);
+  } catch {
+    flashFeedback("批量复制到剪贴板失败");
+  }
+}
+
+/**
+ * 弹出系统「另存为」路径选择框，将指定记录列表导出为带 UTF-8 BOM 的 CSV 文件（兼容 Excel 直接打开不乱码）。
+ * @author Silence
+ * @created 2026-12-08
+ */
+async function exportRecordsCsv(rowsToExport: readonly ExtractedIpRecord[], suffix: string): Promise<void> {
+  if (rowsToExport.length === 0) {
+    flashFeedback("当前没有可导出的记录");
+    return;
+  }
+  const escapeCsv = (val: string | number) => {
+    const str = String(val ?? "");
+    return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+  };
+  const header = ["序号", "IP", "归属地", "次数", "最近时间", "最近请求/日志", "User-Agent"];
+  const body = rowsToExport.map((row, i) =>
+    [i + 1, row.ip, locationOf(row.ip), row.count, row.lastSeenAt, formatRowRequest(row), row.lastUserAgent]
+      .map(escapeCsv)
+      .join(","),
+  );
+  const csv = `\uFEFF${header.join(",")}\r\n${body.join("\r\n")}`;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const defaultName = `ip-extract-${suffix}-${stamp}.csv`;
+  try {
+    const savedPath = await geoExportTextFile(defaultName, csv);
+    if (!savedPath) {
+      flashFeedback("已取消导出");
+      return;
+    }
+    flashFeedback(`已导出 ${rowsToExport.length} 条记录到：${savedPath}`);
+  } catch (err) {
+    flashFeedback(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * 导出已勾选的 IP 记录为 CSV。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function exportSelectedCsv(): void {
+  const selectedSet = new Set(selectedIps.value);
+  const ordered = displayedRecords.value.filter((r) => selectedSet.has(r.ip));
+  const pickedSet = new Set(ordered.map((r) => r.ip));
+  for (const r of records.value) {
+    if (selectedSet.has(r.ip) && !pickedSet.has(r.ip)) {
+      ordered.push(r);
+    }
+  }
+  exportRecordsCsv(ordered, "selected");
 }
 
 /**
@@ -587,13 +800,21 @@ onBeforeUnmount(() => {
             class="h-6 w-full rounded border border-input bg-background pr-2 pl-6 text-[11px] outline-none focus:border-primary"
           />
         </label>
-        <select
-          v-model="sortBy"
-          class="h-6 rounded border border-input bg-background px-1.5 text-[11px] outline-none focus:border-primary"
-        >
-          <option value="recent">按最近出现</option>
-          <option value="count">按出现次数</option>
-        </select>
+        <input
+          v-model="excludeKeyword"
+          type="text"
+          placeholder="排除关键词（空格 / 逗号 / | 分隔多个）"
+          title="输入要排除的关键词，支持用空格、逗号或 | 分隔多个词"
+          class="h-6 min-w-52 flex-1 rounded border border-input bg-background px-2 text-[11px] outline-none focus:border-primary"
+        />
+        <Select
+          :model-value="sortBy"
+          :options="SORT_OPTIONS"
+          size="compact"
+          aria-label="排序方式"
+          trigger-class="h-6 min-w-24 text-[11px]"
+          @update:model-value="sortBy = $event as 'recent' | 'count' | 'ip'"
+        />
         <label class="inline-flex cursor-pointer items-center gap-1 text-muted-foreground select-none">
           <input v-model="excludePrivate" type="checkbox" class="size-3 accent-primary" />
           排除内网/127
@@ -602,6 +823,16 @@ onBeforeUnmount(() => {
           <input v-model="listenAllTerminals" type="checkbox" class="size-3 accent-primary" />
           监听全部终端
         </label>
+        <button
+          type="button"
+          class="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+          :disabled="displayedRecords.length === 0"
+          title="导出当前筛选后的全部 IP 记录（CSV）"
+          @click="exportRecordsCsv(displayedRecords, 'filtered')"
+        >
+          <Download :size="10" />
+          导出
+        </button>
         <span class="text-[10px] text-muted-foreground tabular-nums">
           {{ displayedRecords.length }} IP · {{ totalMatchedLines }} 行
         </span>
@@ -611,12 +842,44 @@ onBeforeUnmount(() => {
         {{ feedbackText }}
       </p>
 
-      <!-- 多选批量操作栏（批量备注 / 批量拉黑 / 批量解封） -->
+      <!-- 多选批量操作栏（批量复制 / 批量备注 / 批量拉黑 / 批量解封） -->
       <div
         v-if="selectedIps.length > 0"
         class="flex shrink-0 flex-wrap items-center gap-2 border-b border-primary/30 bg-primary/10 px-3 py-1 text-[11px]"
       >
         <span class="font-medium text-primary">已勾选 {{ selectedIps.length }} 个 IP</span>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+          @click="copySelectedIps('ip')"
+        >
+          <Copy :size="10" />
+          批量复制 IP
+        </button>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+          @click="copySelectedIps('ip-loc')"
+        >
+          <Copy :size="10" />
+          批量复制 IP+归属地
+        </button>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+          @click="copySelectedIps('ip-loc-req')"
+        >
+          <Copy :size="10" />
+          批量复制 IP+归属地+请求
+        </button>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+          @click="exportSelectedCsv()"
+        >
+          <Download :size="10" />
+          导出已勾选
+        </button>
         <button
           type="button"
           class="inline-flex cursor-pointer items-center gap-1 rounded border border-primary/40 bg-background px-2 py-0.5 text-[11px] text-primary hover:bg-primary/10"
@@ -669,16 +932,17 @@ onBeforeUnmount(() => {
                   @change="toggleSelectAllIps()"
                 />
               </th>
+              <th class="w-10 text-right" :class="TABLE.page.headCell">#</th>
               <th class="w-32 text-left" :class="TABLE.page.headCell">IP</th>
               <th class="w-52 text-left" :class="TABLE.page.headCell">归属地</th>
               <th class="w-14 text-right" :class="TABLE.page.headCell">次数</th>
-              <th class="w-20 text-left" :class="TABLE.page.headCell">最近</th>
-              <th class="text-left" :class="TABLE.page.headCell">最近请求 / 日志（右键可复制/拉黑/解封）</th>
+              <th class="w-36 text-left" :class="TABLE.page.headCell">最近</th>
+              <th class="text-left" :class="TABLE.page.headCell">最近请求 / 日志（右键可复制/查询/拉黑）</th>
             </tr>
           </thead>
           <tbody>
             <tr
-              v-for="row in displayedRecords"
+              v-for="(row, idx) in displayedRecords"
               :key="row.ip"
               :class="rowClass('page')"
               @contextmenu="openRowMenu($event, row)"
@@ -690,6 +954,9 @@ onBeforeUnmount(() => {
                   :checked="selectedIps.includes(row.ip)"
                   @change="toggleSelectIp(row.ip)"
                 />
+              </td>
+              <td class="text-right font-mono text-[11px] text-muted-foreground tabular-nums" :class="TABLE.page.cell">
+                {{ idx + 1 }}
               </td>
               <td
                 class="truncate font-mono text-xs"
@@ -747,7 +1014,7 @@ onBeforeUnmount(() => {
                 :class="TABLE.page.cell"
                 :title="row.lastSeenAt"
               >
-                {{ row.lastSeenAt.slice(11) }}
+                {{ row.lastSeenAt }}
               </td>
               <td
                 class="max-w-0 truncate font-mono text-[11px] text-muted-foreground"
@@ -769,7 +1036,7 @@ onBeforeUnmount(() => {
               </td>
             </tr>
             <tr v-if="displayedRecords.length === 0">
-              <td colspan="6" :class="TABLE.page.emptyCell">
+              <td colspan="7" :class="TABLE.page.emptyCell">
                 等待终端或网站日志输出含 IP 的内容（如在终端执行
                 <code class="font-mono">tail -f /var/log/nginx/access.log</code>）
               </td>
@@ -782,7 +1049,7 @@ onBeforeUnmount(() => {
     <!-- 行右键菜单 -->
     <div
       v-if="rowMenu"
-      class="fixed z-50 w-48 rounded-md border border-border bg-popover p-1 text-xs shadow-xl"
+      class="fixed z-50 w-52 rounded-md border border-border bg-card p-1 text-xs text-card-foreground shadow-xl"
       :style="{ left: `${rowMenu.x}px`, top: `${rowMenu.y}px` }"
       @click.stop
     >
@@ -801,6 +1068,45 @@ onBeforeUnmount(() => {
       >
         <Copy :size="12" class="text-muted-foreground" />
         <span>复制 IP + 归属地</span>
+      </button>
+      <button
+        type="button"
+        class="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent"
+        @click="copyRowRequest(rowMenu.row)"
+      >
+        <Copy :size="12" class="text-muted-foreground" />
+        <span>复制请求</span>
+      </button>
+      <button
+        type="button"
+        class="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent"
+        @click="
+          copyText(
+            `${rowMenu.row.ip} ${locationOf(rowMenu.row.ip)}${formatRowRequest(rowMenu.row) ? ` ${formatRowRequest(rowMenu.row)}` : ''}`,
+            ' IP + 归属地 + 请求',
+          )
+        "
+      >
+        <Copy :size="12" class="text-muted-foreground" />
+        <span>复制 IP + 归属地 + 请求</span>
+      </button>
+      <div class="my-1 h-px bg-border" />
+      <button
+        type="button"
+        class="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent"
+        @click="queryRowLocalDbs(rowMenu.row.ip)"
+      >
+        <Database :size="12" class="text-sky-500" />
+        <span>本地 IP 数据库查询</span>
+      </button>
+      <button
+        v-if="!rowMenu.row.isPrivate"
+        type="button"
+        class="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent"
+        @click="openOnlineGeoInBrowser(rowMenu.row.ip)"
+      >
+        <Globe :size="12" class="text-primary" />
+        <span>在线查询归属地（浏览器）</span>
       </button>
       <button
         type="button"
@@ -841,6 +1147,141 @@ onBeforeUnmount(() => {
       @close="remarkTargetIp = null"
       @save="saveIpRemark"
     />
+
+    <!-- 本地 3 个 IP 数据库查询结果弹框 -->
+    <div
+      v-if="localGeoModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      @click.self="localGeoModal = null"
+    >
+      <div class="w-full max-w-lg rounded-lg border border-border bg-card p-4 text-card-foreground shadow-2xl">
+        <div class="mb-3 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-sm font-semibold">
+            <Database :size="15" class="text-sky-500" />
+            <span>本地 IP 数据库查询结果</span>
+            <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-primary">{{ localGeoModal.ip }}</code>
+          </div>
+          <button
+            type="button"
+            class="grid size-6 cursor-pointer place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+            @click="localGeoModal = null"
+          >
+            <X :size="14" />
+          </button>
+        </div>
+
+        <div class="space-y-2 text-xs">
+          <div class="rounded-md border border-border/80 bg-background/60 p-2.5">
+            <div class="mb-1 flex items-center justify-between">
+              <span class="font-medium">1. ip2region.xdb</span>
+              <span
+                class="rounded px-1.5 py-0.5 text-[10px]"
+                :class="
+                  localGeoModal.ip2region.loaded
+                    ? 'bg-emerald-500/15 text-emerald-500'
+                    : 'bg-muted text-muted-foreground'
+                "
+              >
+                {{ localGeoModal.ip2region.loaded ? "已加载" : "未加载" }}
+              </span>
+            </div>
+            <div class="flex items-center justify-between gap-2 font-mono text-[11px]">
+              <span class="min-w-0 flex-1 break-all text-foreground">
+                {{
+                  localGeoModal.ip2region.result || (localGeoModal.ip2region.loaded ? "未命中" : "未找到 ip2region.xdb")
+                }}
+              </span>
+              <button
+                v-if="localGeoModal.ip2region.result"
+                type="button"
+                class="shrink-0 cursor-pointer rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                @click="copyText(localGeoModal.ip2region.result, ' ip2region 结果')"
+              >
+                复制
+              </button>
+            </div>
+            <div v-if="localGeoModal.ip2region.raw" class="mt-1 truncate font-mono text-[10px] text-muted-foreground">
+              原始：{{ localGeoModal.ip2region.raw }}
+            </div>
+          </div>
+
+          <div class="rounded-md border border-border/80 bg-background/60 p-2.5">
+            <div class="mb-1 flex items-center justify-between">
+              <span class="font-medium">2. GeoLite2-City.mmdb (MaxMind)</span>
+              <span
+                class="rounded px-1.5 py-0.5 text-[10px]"
+                :class="
+                  localGeoModal.mmdb.loaded ? 'bg-emerald-500/15 text-emerald-500' : 'bg-muted text-muted-foreground'
+                "
+              >
+                {{ localGeoModal.mmdb.loaded ? "已加载" : "未加载" }}
+              </span>
+            </div>
+            <div class="flex items-center justify-between gap-2 font-mono text-[11px]">
+              <span class="min-w-0 flex-1 break-all text-foreground">
+                {{ localGeoModal.mmdb.result || (localGeoModal.mmdb.loaded ? "未命中" : "未找到 GeoLite2-City.mmdb") }}
+              </span>
+              <button
+                v-if="localGeoModal.mmdb.result"
+                type="button"
+                class="shrink-0 cursor-pointer rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                @click="copyText(localGeoModal.mmdb.result, ' GeoLite2 结果')"
+              >
+                复制
+              </button>
+            </div>
+          </div>
+
+          <div class="rounded-md border border-border/80 bg-background/60 p-2.5">
+            <div class="mb-1 flex items-center justify-between">
+              <span class="font-medium">3. qqwry.dat (QQ 纯真数据库)</span>
+              <span
+                class="rounded px-1.5 py-0.5 text-[10px]"
+                :class="
+                  localGeoModal.qqwry.loaded ? 'bg-emerald-500/15 text-emerald-500' : 'bg-muted text-muted-foreground'
+                "
+              >
+                {{ localGeoModal.qqwry.loaded ? "已加载" : "未加载" }}
+              </span>
+            </div>
+            <div class="flex items-center justify-between gap-2 font-mono text-[11px]">
+              <span class="min-w-0 flex-1 break-all text-foreground">
+                {{ localGeoModal.qqwry.result || (localGeoModal.qqwry.loaded ? "未命中" : "未找到 qqwry.dat") }}
+              </span>
+              <button
+                v-if="localGeoModal.qqwry.result"
+                type="button"
+                class="shrink-0 cursor-pointer rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                @click="copyText(localGeoModal.qqwry.result, ' QQ 纯真结果')"
+              >
+                复制
+              </button>
+            </div>
+          </div>
+
+          <div class="pt-1 text-[10px] text-muted-foreground break-all">
+            数据库目录：{{ localGeoModal.geoipDir }}（亦支持放在软件同级目录或其 geoip 子目录）
+          </div>
+        </div>
+
+        <div class="mt-3 flex justify-end gap-2">
+          <button
+            type="button"
+            class="cursor-pointer rounded-md border border-border bg-background px-3 py-1.5 text-xs hover:bg-accent"
+            @click="openOnlineGeoInBrowser(localGeoModal.ip)"
+          >
+            浏览器在线查询
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+            @click="localGeoModal = null"
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- 批量备注弹窗 -->
     <div

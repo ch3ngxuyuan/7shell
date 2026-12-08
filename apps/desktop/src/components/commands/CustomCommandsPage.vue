@@ -9,14 +9,29 @@
  * @author Silence
  * @created 2026-12-07
  */
-import { Copy, FolderPlus, Pencil, Play, Plus, Search, Sparkles, Trash2, WandSparkles, X } from "@lucide/vue";
-import { computed, onMounted, ref, watch } from "vue";
+import {
+  Copy,
+  FolderPlus,
+  PanelBottom,
+  Pencil,
+  Play,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  WandSparkles,
+  X,
+} from "@lucide/vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
+import Select, { type SelectOption } from "@/components/ui/Select.vue";
 import { backend } from "@/lib/backend/api";
 import { autoDescribeCommand, useCommandRemarks } from "@/lib/commands/commandRemarks";
+import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
 import { TABLE, rowClass } from "@/lib/table";
 import { useCommandsStore } from "@/stores/commands";
 import { useMonitorStore } from "@/stores/monitor";
+import { useTerminalsStore } from "@/stores/terminals";
 import type { Snippet } from "@/types/snippet";
 
 /** 运维精选命令模板，用于用户一键导入常用排查命令。 */
@@ -51,11 +66,49 @@ const OPS_PRESETS: readonly { name: string; prefix: string; command: string }[] 
 const props = defineProps<{
   /** [custom] 外部独立窗口模式下直接传入的共享 SSH handle */
   overrideHandle?: string | null;
+  /** [custom] 是否以底部固定停靠模式渲染在主工作区底部 */
+  docked?: boolean;
 }>();
 
 const commands = useCommandsStore();
 const monitor = useMonitorStore();
+const terminals = useTerminalsStore();
 const { remarkOf, setRemark, autoFillMissing } = useCommandRemarks();
+const { commandsDockedBottom, setCommandsDockedBottom } = useHostBandwidth();
+
+/**
+ * 切换常用命令底部固定停靠状态：固定到底部后自动关闭当前重复的常用命令标签页回到终端视图。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function toggleDockCommandsBottom(): void {
+  const next = !commandsDockedBottom.value;
+  setCommandsDockedBottom(next);
+  if (next && terminals.activeTab?.kind === "inspect" && terminals.activeTab.view === "commands") {
+    void terminals.closeTab(terminals.activeTab.id);
+  }
+}
+
+// [custom] 常用命令列表行右键菜单状态
+const rowMenu = ref<{ x: number; y: number; snippet: Snippet } | null>(null);
+
+/**
+ * 打开命令列表行右键菜单（发送 / 复制 / 编辑 / 删除）。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function openRowMenu(event: MouseEvent, snippet: Snippet): void {
+  event.preventDefault();
+  const menuW = 176;
+  const menuH = 160;
+  const x = Math.min(event.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(event.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  rowMenu.value = { x, y, snippet };
+}
+
+function closeRowMenu(): void {
+  rowMenu.value = null;
+}
 
 const selectedGroupId = ref<string>("all");
 const keyword = ref("");
@@ -82,6 +135,7 @@ const editRemark = ref("");
 const editAppendCr = ref(true);
 
 onMounted(async () => {
+  window.addEventListener("click", closeRowMenu);
   if (!commands.loaded) {
     await commands.load();
   }
@@ -90,6 +144,10 @@ onMounted(async () => {
   if (duplicateCommands.value.length > 0) {
     await deduplicateCommands(true);
   }
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("click", closeRowMenu);
 });
 
 // 当命令列表更新时，自动为尚无备注的现有命令补全功能备注
@@ -511,15 +569,17 @@ async function copyCommand(snippet: Snippet): Promise<void> {
   <div class="flex min-h-0 flex-1 flex-col gap-2">
     <!-- 顶部操作栏：分组筛选、关键字搜索、新增命令、导入运维模板 -->
     <div class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border pb-2">
-      <select
-        v-model="selectedGroupId"
-        class="rounded-md border border-border bg-background px-2 py-1 text-xs focus:outline-none"
-      >
-        <option value="all">全部分组（{{ flatCommands.length }}）</option>
-        <option v-for="group in commands.groups" :key="group.id" :value="group.id">
-          {{ group.name }}（{{ group.commands.length }}）
-        </option>
-      </select>
+      <Select
+        :model-value="selectedGroupId"
+        :options="[
+          { value: 'all', label: `全部分组（${flatCommands.length}）` },
+          ...commands.groups.map((g): SelectOption => ({ value: g.id, label: `${g.name}（${g.commands.length}）` })),
+        ]"
+        size="compact"
+        aria-label="命令分组筛选"
+        trigger-class="h-[26px] min-w-32 text-xs"
+        @update:model-value="selectedGroupId = $event"
+      />
 
       <div class="relative flex min-w-52 flex-1 items-center">
         <Search :size="12" class="pointer-events-none absolute left-2 text-muted-foreground" />
@@ -585,6 +645,22 @@ async function copyCommand(snippet: Snippet): Promise<void> {
       </button>
 
       <button
+        v-if="!props.docked && !props.overrideHandle"
+        type="button"
+        class="flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors"
+        :class="
+          commandsDockedBottom
+            ? 'border-primary/50 bg-primary/15 text-primary'
+            : 'border-border text-muted-foreground hover:bg-accent hover:text-foreground'
+        "
+        :title="commandsDockedBottom ? '取消底部固定' : '将常用命令面板固定到窗口底部，切换终端时可随时点发'"
+        @click="toggleDockCommandsBottom()"
+      >
+        <PanelBottom :size="12" />
+        {{ commandsDockedBottom ? "已固定底部" : "固定到底部" }}
+      </button>
+
+      <button
         type="button"
         class="flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         :disabled="busy || commands.groups.length === 0"
@@ -609,14 +685,14 @@ async function copyCommand(snippet: Snippet): Promise<void> {
     >
       <span class="font-medium text-primary">已勾选 {{ selectedCommandIds.length }} 条命令</span>
       <span class="text-muted-foreground">移动到分组：</span>
-      <select
-        v-model="batchTargetGroupId"
-        class="rounded border border-border bg-background px-2 py-0.5 text-xs focus:outline-none"
-      >
-        <option v-for="group in commands.groups" :key="group.id" :value="group.id">
-          {{ group.name }}
-        </option>
-      </select>
+      <Select
+        :model-value="batchTargetGroupId"
+        :options="commands.groups.map((g): SelectOption => ({ value: g.id, label: g.name }))"
+        size="compact"
+        aria-label="目标分组"
+        trigger-class="h-6 min-w-28 text-xs"
+        @update:model-value="batchTargetGroupId = $event"
+      />
       <button
         type="button"
         class="cursor-pointer rounded bg-primary px-2.5 py-0.5 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
@@ -661,12 +737,17 @@ async function copyCommand(snippet: Snippet): Promise<void> {
             <th class="w-36 text-left" :class="TABLE.page.headCell">名称</th>
             <th class="w-48 text-left" :class="TABLE.page.headCell">备注</th>
             <th class="w-20 text-left" :class="TABLE.page.headCell">前缀</th>
-            <th class="text-left" :class="TABLE.page.headCell">命令内容</th>
+            <th class="w-[500px] max-w-[500px] text-left" :class="TABLE.page.headCell">命令内容</th>
             <th class="w-36 text-right" :class="TABLE.page.headCell">操作</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="item in filteredCommands" :key="item.snippet.id" :class="rowClass('page')">
+          <tr
+            v-for="item in filteredCommands"
+            :key="item.snippet.id"
+            :class="rowClass('page')"
+            @contextmenu="openRowMenu($event, item.snippet)"
+          >
             <td class="text-center" :class="TABLE.page.cell">
               <input
                 type="checkbox"
@@ -685,8 +766,12 @@ async function copyCommand(snippet: Snippet): Promise<void> {
             <td class="truncate font-mono text-muted-foreground" :class="TABLE.page.cell">
               {{ item.snippet.prefix || "-" }}
             </td>
-            <td class="truncate font-mono text-muted-foreground" :class="TABLE.page.cell" :title="item.snippet.command">
-              {{ item.snippet.command }}
+            <td
+              class="max-w-[500px] font-mono text-muted-foreground"
+              :class="TABLE.page.cell"
+              :title="item.snippet.command"
+            >
+              <div class="max-w-[500px] truncate">{{ item.snippet.command }}</div>
             </td>
             <td class="text-right" :class="TABLE.page.cell">
               <div class="inline-flex items-center gap-1">
@@ -734,6 +819,62 @@ async function copyCommand(snippet: Snippet): Promise<void> {
       </table>
     </div>
 
+    <!-- [custom] 行右键菜单：发送到终端 / 复制 / 编辑 / 删除 -->
+    <Teleport to="body">
+      <div
+        v-if="rowMenu"
+        class="fixed z-50 w-44 rounded-md border border-border bg-card p-1 text-xs text-card-foreground shadow-xl"
+        :style="{ left: `${rowMenu.x}px`, top: `${rowMenu.y}px` }"
+        @click.stop
+      >
+        <button
+          type="button"
+          class="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-primary hover:bg-accent"
+          @click="
+            sendToTerminal(rowMenu.snippet);
+            closeRowMenu();
+          "
+        >
+          <Play :size="12" />
+          <span>发送到当前终端</span>
+        </button>
+        <button
+          type="button"
+          class="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent"
+          @click="
+            copyCommand(rowMenu.snippet);
+            closeRowMenu();
+          "
+        >
+          <Copy :size="12" class="text-muted-foreground" />
+          <span>复制命令</span>
+        </button>
+        <button
+          type="button"
+          class="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent"
+          @click="
+            openEdit(rowMenu.snippet);
+            closeRowMenu();
+          "
+        >
+          <Pencil :size="12" class="text-muted-foreground" />
+          <span>编辑命令</span>
+        </button>
+        <div class="my-1 h-px bg-border" />
+        <button
+          type="button"
+          class="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-destructive hover:bg-destructive/10"
+          @click="
+            removeCommand(rowMenu.snippet);
+            closeRowMenu();
+          "
+        >
+          <Trash2 :size="12" />
+          <span>删除命令</span>
+        </button>
+      </div>
+    </Teleport>
+
     <!-- 新增/编辑命令弹窗 -->
     <div
       v-if="editorOpen"
@@ -756,12 +897,14 @@ async function copyCommand(snippet: Snippet): Promise<void> {
           <div class="grid grid-cols-2 gap-2">
             <div>
               <label class="mb-1 block text-muted-foreground">所属分组</label>
-              <select
-                v-model="editGroupId"
-                class="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus:outline-none"
-              >
-                <option v-for="group in commands.groups" :key="group.id" :value="group.id">{{ group.name }}</option>
-              </select>
+              <Select
+                :model-value="editGroupId"
+                :options="commands.groups.map((g): SelectOption => ({ value: g.id, label: g.name }))"
+                size="compact"
+                aria-label="所属分组"
+                trigger-class="h-[30px] w-full text-xs"
+                @update:model-value="editGroupId = $event"
+              />
             </div>
             <div>
               <label class="mb-1 block text-muted-foreground">快捷前缀（可选）</label>

@@ -7,6 +7,37 @@
 
 ---
 
+## [2026-12-08] - `my-dev` 定制增强
+
+### 新增（Added）
+- **IP 归属地三库互补（含 QQ 纯真库）与导出/查询增强（`src-tauri/src/ip_geo.rs`、`ipGeo.ts`）**：
+  - 集成纯 Rust **QQ 纯真数据库 `qqwry.dat`**（GBK 解码），与 `ip2region.xdb`、`GeoLite2-City.mmdb` 组成三库互补与热加载；扩展离线库搜索路径，支持环境变量 `SEVENSHELL_GEOIP_DIR`、**软件同级目录**（`<exe_dir>/geoip`、`<exe_dir>`）及默认配置目录。
+  - 新增后端命令 `geo_lookup_all_local`（同时返回本地 3 库查询明细）、`geo_open_external_url`（默认浏览器打开在线归属地查询页）及 `geo_export_text_file`（调用系统原生「另存为」对话框选择保存路径导出 CSV/TXT）。
+  - 「其他设置」新增在线归属地查询 URL 模板配置（默认 `https://www.ip138.com/iplookup.php?ip={ip}`）。
+- **终端实时 IP 提取窗全面升级（`TerminalIpExtractorWindow.vue`、`terminalIpExtractor.ts`）**：
+  - 列表新增**序号列 `#`** 与 **按 IP 数值排序**，最近访问时间补全**年月日**；排除关键词输入框加宽，高频日志采用异步分片摄取防卡顿。
+  - 右键菜单新增**复制请求**、**复制 IP + 归属地 + 请求**、**本地 3 库对比查询弹框**、**浏览器在线查询**；批量操作新增**批量复制 IP / IP+归属地 / IP+归属地+请求**以及**导出筛选后或已勾选记录（原生另存为 CSV）**。
+- **网站日志查看与历史搜索增强（`WebLogViewerPage.vue`、`webLogLineTools.ts`）**：
+  - 默认改为**不换行**展示；实时查看支持**自定义刷新秒数（1–300s）**，包含过滤（+包含正则）与排除过滤（+正则排除）各占一行一半。
+  - 实时查看与历史搜索共用**时间戳正则提取转换**（提取 10/13 位时间戳并转为 `YYYY-MM-DD HH:mm:ss` 显示到行尾）与 **「显示IP归属地」** 勾选框（自动提取每行首个合法 IP 并在行首展示归属地标签）。
+  - 历史搜索新增 **「去除搜索记录的行号」** 勾选框，展示与复制时自动剥离 `grep -n` 行首自带的源文件行号前缀（如 `123:` / `123-`）。
+- **文件管理与外部独立窗口双向停靠/回归（`detachedDockChannel.ts`、`DetachedWindowApp.vue`、`FileBrowser.vue`、`TerminalWorkspacePane.vue` 等）**：
+  - 终端内嵌文件管理保留**底部 / 左侧 / 右侧停靠**与**独立标签**切换，并新增**关闭按钮**及**弹出外部独立窗口**。
+  - 所有弹出为外部独立窗口的视图（文件管理、SSH 终端、网络连接、Web 请求追踪、终端 IP 提取、安全运维、常用命令）弹出时同步关闭原窗口并完整保留内容；新增跨窗口通道 `detachedDockChannel.ts`，外部独立窗口顶栏统一提供 **「返回标签 / 主窗悬浮 / 底部停靠」** 回归按钮。
+- **常用命令、监控入口、网络排序与隐私隐藏联动**：
+  - **常用命令（`CustomCommandsPage.vue`）**：支持持久化**固定到底部**，命令内容列最大宽度限制为 `500px`，新增行右键菜单（发送 / 复制 / 编辑 / 删除）。
+  - **主机监控面板（`MonitorPanel.vue`）**：在「终端实时 IP 提取」下方新增 **「查看网站日志」** 与 **「文件内容搜索」** 快捷入口。
+  - **网络连接与进程表（`NetworkReport.vue`、`DetachedConnectionsView.vue`、`inspectFilters.ts`、`ProcessTable.vue`）**：网络连接列表新增按 **IP、接收流量** 排序；进程管理列表 **PID 列改为左对齐**。
+  - **全局隐私隐藏（`OtherCustomSettings.vue`、`bandwidthConfig.ts`、`TabStrip.vue`）**：「其他设置」开关更名为 **「隐藏用户与主机地址」**，联动隐藏会话列表、主机监控、终端底栏、标签栏、主窗浮动窗及外部独立窗口标题中的 IP。
+
+### 修复（Fixed）
+- **托盘退出与 WebView2 残留进程修复（`src-tauri/src/tray.rs`、`commands/app.rs`、`lib.rs`）**：修复最小化到系统托盘后右键无法退出及残留 `msedgewebview2.exe` 进程的问题，并限定仅主窗口响应托盘最小化与全局退出销毁。
+- **终端滚动条与实时日志洪峰卡顿修复（`TerminalPane.vue`）**：引入自适应流速合批（常规交互直写、高频日志洪峰自动切换 rAF 合批）与高亮节流，避免大量实时日志导致终端卡死；修复 xterm 6.0 滚动条位置偏移及鼠标悬停消失无法拖动的问题。
+- **文件管理独立窗口空白修复（`stores/files.ts`、`DetachedWindowApp.vue`）**：通过 `adoptHandle` 复用现有 SFTP 句柄与当前路径状态，解决文件管理弹出外部独立窗口后看不到文件列表的问题。
+- **全局右键菜单透明与下拉选项框异常修复**：将全部透明 `bg-popover` 菜单替换为不透明 `bg-card text-card-foreground`；将自定义页面中全部原生 `<select>` 替换为主题化 `Select.vue`，解决排序/日志下拉框偶现空白或显示缓慢的问题。
+
+---
+
 ## [2026-12-07] - `my-dev` 定制增强
 
 ### 修复（Fixed）

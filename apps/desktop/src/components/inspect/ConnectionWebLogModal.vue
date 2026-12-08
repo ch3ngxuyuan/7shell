@@ -31,8 +31,10 @@ const props = withDefaults(
     location?: string;
     /** 是否以嵌入式全屏模式运行在系统级外部独立窗口中。 */
     embedded?: boolean;
+    /** 弹出独立窗口时用于恢复原弹窗筛选与查询快照的键名。 */
+    snapshotKey?: string;
   }>(),
-  { embedded: false },
+  { embedded: false, snapshotKey: "" },
 );
 
 const emit = defineEmits<{
@@ -130,6 +132,27 @@ const filteredEntries = computed<readonly WebRequestLogRow[]>(() => {
  */
 async function popOutToOsWindow(): Promise<void> {
   if (!props.handle || !props.ip) return;
+  const snapKey = `${props.handle}-${props.ip}-${Date.now()}`;
+  try {
+    window.localStorage.setItem(
+      `sevenshell:custom:detached-weblog:${snapKey}`,
+      JSON.stringify({
+        snapshot: snapshot.value,
+        limitInput: limitInput.value,
+        fullFile: fullFile.value,
+        selectedFiles: selectedFiles.value,
+        filesInitialized: filesInitialized.value,
+        keyword: keyword.value,
+        keywordRegex: keywordRegex.value,
+        timeStart: timeStart.value,
+        timeEnd: timeEnd.value,
+        pathFilter: pathFilter.value,
+        uaFilter: uaFilter.value,
+      }),
+    );
+  } catch {
+    // 忽略存储空间受限异常
+  }
   const opened = await openDetachedWindow({
     kind: "web-logs",
     key: `${props.handle}-${props.ip}`,
@@ -140,6 +163,7 @@ async function popOutToOsWindow(): Promise<void> {
       pid: props.pid ?? "",
       process: props.processName ?? "",
       location: props.location ?? "",
+      snapshotKey: snapKey,
     },
     width: 1120,
     height: 680,
@@ -278,9 +302,50 @@ function methodClass(method: string): string {
   return "text-muted-foreground";
 }
 
+let snapshotRestored = false;
+
 watch(
   () => [props.ip, props.handle, props.pid] as const,
   ([ip]) => {
+    if (props.embedded && props.snapshotKey && !snapshotRestored) {
+      snapshotRestored = true;
+      const storageKey = `sevenshell:custom:detached-weblog:${props.snapshotKey}`;
+      try {
+        const raw = window.localStorage.getItem(storageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            snapshot?: ConnectionWebLogsSnapshot | null;
+            limitInput?: number;
+            fullFile?: boolean;
+            selectedFiles?: string[];
+            filesInitialized?: boolean;
+            keyword?: string;
+            keywordRegex?: boolean;
+            timeStart?: string;
+            timeEnd?: string;
+            pathFilter?: string;
+            uaFilter?: string;
+          };
+          if (parsed.snapshot) snapshot.value = parsed.snapshot;
+          if (typeof parsed.limitInput === "number") limitInput.value = parsed.limitInput;
+          if (typeof parsed.fullFile === "boolean") fullFile.value = parsed.fullFile;
+          if (Array.isArray(parsed.selectedFiles)) selectedFiles.value = parsed.selectedFiles;
+          if (typeof parsed.filesInitialized === "boolean") filesInitialized.value = parsed.filesInitialized;
+          if (typeof parsed.keyword === "string") keyword.value = parsed.keyword;
+          if (typeof parsed.keywordRegex === "boolean") keywordRegex.value = parsed.keywordRegex;
+          if (typeof parsed.timeStart === "string") timeStart.value = parsed.timeStart;
+          if (typeof parsed.timeEnd === "string") timeEnd.value = parsed.timeEnd;
+          if (typeof parsed.pathFilter === "string") pathFilter.value = parsed.pathFilter;
+          if (typeof parsed.uaFilter === "string") uaFilter.value = parsed.uaFilter;
+          window.localStorage.removeItem(storageKey);
+          if (snapshot.value) {
+            return;
+          }
+        }
+      } catch {
+        // 忽略损坏快照并回退重新查询
+      }
+    }
     keyword.value = "";
     showScannedFiles.value = false;
     filesInitialized.value = false;

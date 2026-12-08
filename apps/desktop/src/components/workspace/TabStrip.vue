@@ -41,8 +41,11 @@ import { cn } from "@/lib/utils";
 import { TAB_MAX_WIDTH_PX } from "@/types/app";
 import { protocolSupports } from "@/types/generated/protocols";
 import { openDetachedWindow } from "@/lib/backend/detachedWindow";
+import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
+import { terminalTail } from "@/lib/terminal/buffers";
 import { floatTab, isTabFloating, toggleFloatTab } from "@/lib/workspace/useFloatingTabs";
 import { useAppStore } from "@/stores/app";
+import { useFilesStore } from "@/stores/files";
 import { usePreferencesStore } from "@/stores/preferences";
 import {
   type InspectView,
@@ -63,6 +66,7 @@ const props = withDefaults(
 const { t } = useI18n();
 const preferences = usePreferencesStore();
 const terminals = useTerminalsStore();
+const { hideSessionEndpoint } = useHostBandwidth();
 const app = useAppStore();
 const { openMenu } = useContextMenu();
 
@@ -213,27 +217,63 @@ function onDrop(event: DragEvent, tab: WorkspaceTab): void {
  */
 async function popOutWorkspaceTab(tab: WorkspaceTab, point?: { x: number; y: number }): Promise<void> {
   if (tab.kind === "terminal" && tab.handle) {
+    const snapKey = `${tab.handle}-${Date.now()}`;
+    try {
+      const historyText = terminalTail(tab.handle, 500);
+      if (historyText) {
+        window.localStorage.setItem(`sevenshell:custom:detached-term:${snapKey}`, historyText);
+      }
+    } catch {
+      // 忽略存储异常
+    }
     const opened = await openDetachedWindow({
       kind: "terminal",
       key: tab.handle,
       title: `终端 · ${tab.session.name}`,
-      params: { handle: tab.handle },
+      params: { handle: tab.handle, snapshotKey: snapKey },
       width: 980,
       height: 620,
     });
-    if (opened) return;
+    if (opened) {
+      terminals.detachTabToExternal(tab.id);
+      return;
+    }
+  } else if (tab.kind === "files" && tab.handle) {
+    const filesStore = useFilesStore();
+    const currentPath = filesStore.browser(tab.handle)?.path ?? "";
+    const opened = await openDetachedWindow({
+      kind: "files",
+      key: tab.handle,
+      title: `文件管理 · ${tab.session.name}`,
+      params: {
+        handle: tab.handle,
+        protocol: tab.session.protocol,
+        sessionId: tab.session.id,
+        path: currentPath,
+      },
+      width: 960,
+      height: 620,
+    });
+    if (opened) {
+      terminals.detachTabToExternal(tab.id);
+      return;
+    }
   } else if (tab.kind === "inspect" && (tab.view === "security" || tab.view === "commands")) {
     const owner = terminals.terminalTabs.find((item) => item.session.id === tab.session.id && item.handle !== null);
     const handle = owner?.handle ?? "";
+    const titleHost = hideSessionEndpoint.value ? tab.session.name || "主机" : tab.session.host;
     const opened = await openDetachedWindow({
       kind: tab.view,
       key: `${tab.session.id}-${tab.view}`,
-      title: `${tab.view === "security" ? "安全运维" : "常用命令"} · ${tab.session.host}`,
+      title: `${tab.view === "security" ? "安全运维" : "常用命令"} · ${titleHost}`,
       params: { handle },
       width: 1080,
       height: 680,
     });
-    if (opened) return;
+    if (opened) {
+      void terminals.closeTab(tab.id);
+      return;
+    }
   }
   if (point) {
     floatTab(tab.id, point);
@@ -352,9 +392,10 @@ function tabSystem(tab: WorkspaceTab) {
 function tabLabel(tab: WorkspaceTab): string {
   switch (tab.kind) {
     case "inspect": {
-      // [custom] 各标签标题显示在会话名称前面（如「网络 · 生产Web (192.168.1.10)」）
-      const hostTag =
-        tab.session.name && tab.session.name !== tab.session.host
+      // [custom] 各标签标题显示在会话名称前面；开启“隐藏用户与主机地址”时仅显示会话名，不显示 IP
+      const hostTag = hideSessionEndpoint.value
+        ? tab.session.name || "主机"
+        : tab.session.name && tab.session.name !== tab.session.host
           ? `${tab.session.name} (${tab.session.host})`
           : tab.session.host;
       if (tab.view === "security") {

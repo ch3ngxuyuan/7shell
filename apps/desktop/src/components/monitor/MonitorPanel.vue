@@ -133,6 +133,7 @@ const {
   chartMode: networkChartMode,
   alertThresholds,
   disksExpanded,
+  hideSessionEndpoint,
   getBandwidthMbps,
   setBandwidthMbps,
   toggleChartMode,
@@ -317,7 +318,8 @@ function openDiskMenu(event: MouseEvent, disk: DiskUsage): void {
         </button>
       </div>
 
-      <div class="mt-1.5 flex items-center gap-2">
+      <!-- [custom] 开启隐藏会话 IP 时，同步隐藏主机监控面板中的地址 IP -->
+      <div v-if="!hideSessionEndpoint" class="mt-1.5 flex items-center gap-2">
         <span class="text-[10px] tracking-wide text-muted-foreground uppercase">{{ t("monitor.address") }}</span>
         <span class="min-w-0 flex-1 truncate font-mono text-xs">{{ host }}</span>
         <button
@@ -766,6 +768,25 @@ function openDiskMenu(event: MouseEvent, disk: DiskUsage): void {
           @click="openTerminalIpExtractor(monitor.target?.handle ?? null)"
         >
           <span class="min-w-0 flex-1 truncate">终端实时 IP 提取（tail 日志）</span>
+          <ChevronRight :size="11" class="shrink-0 text-muted-foreground" />
+        </button>
+        <!-- [custom] 快捷入口：查看网站日志与文件内容搜索 -->
+        <button
+          type="button"
+          class="flex w-full items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-primary/40 hover:bg-accent/40 disabled:cursor-default disabled:opacity-50"
+          :disabled="session === null"
+          @click="open('weblogs')"
+        >
+          <span class="min-w-0 flex-1 truncate">查看网站日志</span>
+          <ChevronRight :size="11" class="shrink-0 text-muted-foreground" />
+        </button>
+        <button
+          type="button"
+          class="flex w-full items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-primary/40 hover:bg-accent/40 disabled:cursor-default disabled:opacity-50"
+          :disabled="session === null"
+          @click="open('filesearch')"
+        >
+          <span class="min-w-0 flex-1 truncate">文件内容搜索</span>
           <ChevronRight :size="11" class="shrink-0 text-muted-foreground" />
         </button>
       </section>

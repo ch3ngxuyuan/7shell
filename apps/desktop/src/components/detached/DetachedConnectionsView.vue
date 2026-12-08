@@ -13,13 +13,21 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ConnectionFilterBar from "@/components/inspect/ConnectionFilterBar.vue";
 import ConnectionWebLogModal from "@/components/inspect/ConnectionWebLogModal.vue";
 import IpRemarkModal from "@/components/inspect/IpRemarkModal.vue";
+import SortHeader from "@/components/ui/SortHeader.vue";
 import { backend } from "@/lib/backend/api";
 import { hostBlacklistBan } from "@/lib/backend/hostSecurity";
 import { formatSize } from "@/lib/files/format";
 import { UNKNOWN } from "@/lib/monitor/format";
-import { collectConnectionStates, createConnectionFilter, filterConnections } from "@/lib/monitor/inspectFilters";
+import {
+  type ConnectionSortKey,
+  collectConnectionStates,
+  createConnectionFilter,
+  filterConnections,
+  sortConnections,
+} from "@/lib/monitor/inspectFilters";
 import { useIpGeo } from "@/lib/monitor/ipGeo";
 import { connectionsFor, listenerRows } from "@/lib/monitor/sockets";
+import { type SortDirection, startsDescending } from "@/lib/sort";
 import { TABLE, rowClass } from "@/lib/table";
 import type { SocketRow } from "@/types/monitor";
 
@@ -30,6 +38,7 @@ const props = defineProps<{
   port: number;
   processName: string;
   pid: number | null;
+  snapshotKey?: string;
 }>();
 
 const { lookup: lookupIpGeo, locationOf, remarkOf, hasRemark, setRemark } = useIpGeo();
@@ -38,9 +47,22 @@ const loading = ref(false);
 const errorText = ref<string | null>(null);
 const allSockets = ref<SocketRow[]>([]);
 const filter = ref(createConnectionFilter());
+const connSort = ref<ConnectionSortKey | null>(null);
+const connDescending = ref(false);
 const remarkTargetIp = ref<string | null>(null);
 const webLogTargetIp = ref<string | null>(null);
 const banFeedback = ref<string | null>(null);
+
+/**
+ * 切换独立网络连接表的排序列与升降序。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function orderConnectionsBy(key: ConnectionSortKey, first: SortDirection): void {
+  const chosen = connSort.value === key;
+  connSort.value = key;
+  connDescending.value = chosen ? !connDescending.value : startsDescending(first);
+}
 
 let pollTimer: number | null = null;
 
@@ -66,7 +88,13 @@ const allConnections = computed(() => {
 
 const connectionStates = computed(() => collectConnectionStates(allConnections.value));
 
-const connections = computed(() => filterConnections(allConnections.value, filter.value, (ip) => locationOf(ip)));
+const connections = computed(() =>
+  sortConnections(
+    filterConnections(allConnections.value, filter.value, (ip) => locationOf(ip)),
+    connSort.value,
+    connDescending.value,
+  ),
+);
 
 watch(
   allConnections,
@@ -133,6 +161,28 @@ function bytes(value: number | null): string {
 }
 
 onMounted(() => {
+  // [custom] 恢复弹出前原连接面板的筛选、排序与快照数据，避免弹出瞬间空白或丢失条件
+  if (props.snapshotKey) {
+    const storageKey = `sevenshell:custom:detached-conn:${props.snapshotKey}`;
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          filter?: ReturnType<typeof createConnectionFilter>;
+          connSort?: ConnectionSortKey | null;
+          connDescending?: boolean;
+          sockets?: SocketRow[];
+        };
+        if (parsed.filter) filter.value = { ...createConnectionFilter(), ...parsed.filter };
+        if (parsed.connSort !== undefined) connSort.value = parsed.connSort;
+        if (typeof parsed.connDescending === "boolean") connDescending.value = parsed.connDescending;
+        if (Array.isArray(parsed.sockets)) allSockets.value = parsed.sockets;
+        window.localStorage.removeItem(storageKey);
+      }
+    } catch {
+      // 忽略损坏快照
+    }
+  }
   void refresh();
   pollTimer = window.setInterval(() => {
     void refresh();
@@ -186,12 +236,36 @@ onBeforeUnmount(() => {
       <table :class="TABLE.page.table" aria-label="外部独立网络连接列表">
         <thead :class="TABLE.page.head">
           <tr :class="TABLE.page.headRow">
-            <th class="w-40 text-left" :class="TABLE.page.headCell">IP</th>
+            <th
+              class="w-40 text-left"
+              :class="TABLE.page.headCell"
+              :aria-sort="connSort === 'peer' ? (connDescending ? 'descending' : 'ascending') : 'none'"
+            >
+              <SortHeader
+                label="IP"
+                :sorted="connSort === 'peer'"
+                :descending="connDescending"
+                hint="按 IP 排序"
+                @sort="orderConnectionsBy('peer', 'ascending')"
+              />
+            </th>
             <th class="text-left" :class="TABLE.page.headCell">归属地</th>
             <th class="w-24 text-right" :class="TABLE.page.headCell">端口</th>
             <th class="w-28 text-left" :class="TABLE.page.headCell">状态</th>
             <th class="w-24 text-right" :class="TABLE.page.headCell">发送</th>
-            <th class="w-24 text-right" :class="TABLE.page.headCell">接收</th>
+            <th
+              class="w-24 text-right"
+              :class="TABLE.page.headCell"
+              :aria-sort="connSort === 'received' ? (connDescending ? 'descending' : 'ascending') : 'none'"
+            >
+              <SortHeader
+                label="接收"
+                :sorted="connSort === 'received'"
+                :descending="connDescending"
+                hint="按接收流量排序"
+                @sort="orderConnectionsBy('received', 'descending')"
+              />
+            </th>
           </tr>
         </thead>
         <tbody>

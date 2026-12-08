@@ -130,7 +130,8 @@ pub fn window_quit_guard(state: State<'_, ShellState>, armed: bool) {
 #[tauri::command]
 pub fn window_quit(window: WebviewWindow, state: State<'_, ShellState>) {
     state.approve_quit();
-    let _ = window.close();
+    // [custom] 统一走强制清理退出路径，确保所有独立窗口与 WebView2 子进程彻底释放
+    crate::tray::force_exit_app(window.app_handle());
 }
 
 #[cfg(test)]

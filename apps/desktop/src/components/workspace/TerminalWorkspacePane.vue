@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CircleAlert, Columns2, Folder, ListChecks, LoaderCircle, Plus, RotateCw, Rows2 } from "@lucide/vue";
+import { CircleAlert, Columns2, Folder, ListChecks, LoaderCircle, Plus, RotateCw, Rows2, X } from "@lucide/vue";
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
@@ -10,10 +10,14 @@ import TerminalPane from "@/components/terminal/TerminalPane.vue";
 import SplitDivider from "@/components/workspace/SplitDivider.vue";
 import TerminalSchemeMenu from "@/components/workspace/TerminalSchemeMenu.vue";
 import { describeShellError } from "@/i18n/errors";
+// [custom] 终端下方文件管理面板支持弹出为外部独立窗口
+import { openDetachedWindow } from "@/lib/backend/detachedWindow";
+import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
 import { sessionEndpoint } from "@/lib/menu/sessions";
 import { cn } from "@/lib/utils";
 import { MIN_FILE_PANEL_PX, MIN_PANE_PX, SIDE_DIVIDER_PX, SIDE_PANE_KEEP_PX } from "@/lib/workspace/split";
 import { usePreferencesStore } from "@/stores/preferences";
+import { useFilesStore } from "@/stores/files";
 import { type TerminalTab, useTerminalsStore } from "@/stores/terminals";
 import type { DockedPanelPlacement, TerminalPanelPlacement } from "@/types/app";
 import { protocolSupports } from "@/types/generated/protocols";
@@ -22,7 +26,9 @@ import type { BackspaceMode, TerminalEncoding } from "@/types/session";
 const props = defineProps<{ tab: TerminalTab; active: boolean; split: boolean; width: number; height: number }>();
 const { t } = useI18n();
 const preferences = usePreferencesStore();
+const files = useFilesStore();
 const terminals = useTerminalsStore();
+const { hideSessionEndpoint } = useHostBandwidth();
 /** The selected half stays with this terminal when its workspace or geometry changes. */
 const panelTab = ref<"files" | "commands">("files");
 
@@ -124,6 +130,33 @@ function chooseCommandPlacement(value: DockedPanelPlacement): void {
   void terminals.changeTabCommandPlacement(props.tab, value, { remember: true });
 }
 
+/**
+ * [custom] 将当前终端下方停靠的文件管理面板弹出为系统级外部独立窗口，并关闭原文件面板（保持目录与会话不断开）。
+ * @author Silence
+ * @created 2026-12-08
+ */
+async function popOutFilesToWindow(tab: TerminalTab): Promise<void> {
+  const fileHandle = tab.panel?.handle;
+  if (!fileHandle) return;
+  const currentPath = files.browser(fileHandle)?.path ?? "";
+  const opened = await openDetachedWindow({
+    kind: "files",
+    key: fileHandle,
+    title: `文件管理 · ${tab.session.name}`,
+    params: {
+      handle: fileHandle,
+      protocol: tab.session.protocol,
+      sessionId: tab.session.id,
+      path: currentPath,
+    },
+    width: 960,
+    height: 620,
+  });
+  if (opened) {
+    terminals.detachPanelToExternal(tab);
+  }
+}
+
 function translate(key: string, params?: Record<string, string>): string {
   return params ? t(key, params) : t(key);
 }
@@ -162,7 +195,7 @@ const endedReason = computed(() => {
         class="flex shrink-0 items-center gap-1 border-t border-border bg-card/30 px-2 py-1 cursor-default select-none"
       >
         <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
-          {{ sessionEndpoint(tab.session, t) }}
+          {{ hideSessionEndpoint ? tab.session.name : sessionEndpoint(tab.session, t) }}
         </span>
         <template v-if="!split">
           <button
@@ -307,10 +340,24 @@ const endedReason = computed(() => {
           :handle="tab.panel.handle"
           :protocol="tab.session.protocol"
           :panel-placement="terminals.effectivePlacement(tab)"
+          :closable="true"
+          :detachable="true"
           class="min-h-0 flex-1"
           @choose-panel-placement="choosePlacement($event)"
+          @detach="popOutFilesToWindow(tab)"
+          @close="terminals.togglePanel(tab)"
         />
-        <div v-else class="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-center">
+        <div v-else class="relative flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-center">
+          <!-- [custom] 文件面板加载中或失败时也可一键关闭 -->
+          <button
+            type="button"
+            class="absolute top-2 right-2 grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            :title="t('terminal.panel.close')"
+            :aria-label="t('terminal.panel.close')"
+            @click="terminals.togglePanel(tab)"
+          >
+            <X :size="12" />
+          </button>
           <CircleAlert v-if="tab.panel?.status === 'failed'" :size="18" class="text-destructive" />
           <LoaderCircle v-else :size="18" class="animate-spin text-muted-foreground" />
           <p v-if="tab.panel?.failure" class="text-xs">

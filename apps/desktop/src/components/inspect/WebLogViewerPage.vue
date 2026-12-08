@@ -23,9 +23,12 @@ import {
 } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
+import Select, { type SelectOption } from "@/components/ui/Select.vue";
 import { backend } from "@/lib/backend/api";
 import { hostWebLogList, hostWebLogSearch, hostWebLogTail } from "@/lib/backend/hostSecurity";
+import { useIpGeo } from "@/lib/monitor/ipGeo"; // [custom] 网站日志行首 IP 归属地查询
 import { type WebLogSearchHistoryEntry, useWebLogSearchHistory } from "@/lib/monitor/searchHistory";
+import { collectUniqueIps, extractFirstIpFromLogLine, stripGrepLineNumberPrefix } from "@/lib/monitor/webLogLineTools"; // [custom] 网站日志去行号与 IP 提取工具
 import { ingestExternalLogLines, openTerminalIpExtractor } from "@/lib/terminal/terminalIpExtractor";
 import { useMonitorStore } from "@/stores/monitor";
 
@@ -52,11 +55,81 @@ const excludePattern = ref("");
 const isRegex = ref(false);
 const excludeRegex = ref(true);
 const caseSensitive = ref(false);
-const wordWrap = ref(true);
+const wordWrap = ref(false);
 const autoFollow = ref(true);
 const polling = ref(false);
-const pollIntervalMs = ref(2000);
+const pollIntervalSec = ref(2);
 const lastIngestedTailLine = ref("");
+// [custom] 实时查看与历史搜索共用的时间戳正则提取转换配置（例如 [timestamp]=(\d{10,13})）
+const timestampPattern = ref("");
+// [custom] 实时与历史共用的行首显示 IP 归属地开关；以及历史搜索专用的去除源文件行号开关
+const showIpGeo = ref(false);
+const stripHistoryLineNumber = ref(false);
+const { lookup: lookupIpGeo, locationOf: ipLocationOf } = useIpGeo();
+
+const discoveredFileOptions = computed<SelectOption[]>(() =>
+  discoveredFiles.value.map((file) => ({ value: file, label: file })),
+);
+
+/**
+ * 编译用户设置的时间戳提取正则（支持捕获组，如 `[timestamp]=(\d{10,13})`）。
+ * @author Silence
+ * @created 2026-12-08
+ */
+const compiledTimestampRegex = computed<{ re: RegExp | null; err: string | null }>(() => {
+  const raw = timestampPattern.value.trim();
+  if (!raw) return { re: null, err: null };
+  try {
+    return { re: new RegExp(raw, "g"), err: null };
+  } catch (e) {
+    return { re: null, err: e instanceof Error ? e.message : "正则表达式无效" };
+  }
+});
+
+/**
+ * 将 10 位秒级或 13 位毫秒级时间戳格式化为 `YYYY-MM-DD HH:mm:ss`。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function formatUnixTimestamp(rawDigits: string): string | null {
+  if (!/^\d{10}(\d{3})?$/.test(rawDigits)) return null;
+  const num = Number(rawDigits);
+  const ms = rawDigits.length === 10 ? num * 1000 : num;
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/**
+ * 从单行日志中按正则提取时间戳并转换为 `YYYY-MM-DD HH:mm:ss` 展示文本。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function extractFormattedTimestamps(line: string): string {
+  const re = compiledTimestampRegex.value.re;
+  if (!re) return "";
+  re.lastIndex = 0;
+  const formatted: string[] = [];
+  let match: RegExpExecArray | null;
+  let guard = 0;
+  while ((match = re.exec(line)) !== null && guard < 10) {
+    guard += 1;
+    const candidate = match[1] ?? match[0] ?? "";
+    const digitsMatch = /\d{13}|\d{10}/.exec(candidate);
+    if (digitsMatch) {
+      const ts = formatUnixTimestamp(digitsMatch[0]);
+      if (ts && !formatted.includes(ts)) {
+        formatted.push(ts);
+      }
+    }
+    if (match[0].length === 0) {
+      re.lastIndex += 1;
+    }
+  }
+  return formatted.join(" | ");
+}
 
 // 历史搜索参数与耗时进度
 const historyPattern = ref("");
@@ -257,13 +330,15 @@ async function runHistorySearch(): Promise<void> {
  */
 function startPolling(): void {
   stopPolling();
+  const safeSec = Math.min(300, Math.max(1, Math.floor(Number(pollIntervalSec.value) || 2)));
+  pollIntervalSec.value = safeSec;
   polling.value = true;
   void runTailOnce();
   pollTimer = window.setInterval(() => {
     if (props.active && mode.value === "tail" && !loading.value) {
       void runTailOnce();
     }
-  }, pollIntervalMs.value);
+  }, safeSec * 1000);
 }
 
 function stopPolling(): void {
@@ -283,18 +358,47 @@ function togglePolling(): void {
 }
 
 /**
+ * 计算展示用的日志行对象（按需去除历史搜索行号前缀、提取首个 IP 与格式化时间戳）。
+ * @author Silence
+ * @created 2026-12-08
+ */
+const renderedLines = computed(() => {
+  const shouldStrip = mode.value === "history" && stripHistoryLineNumber.value;
+  const needIp = showIpGeo.value;
+  return lines.value.map((rawLine) => {
+    const text = shouldStrip ? stripGrepLineNumberPrefix(rawLine) : rawLine;
+    const ip = needIp ? extractFirstIpFromLogLine(text) : "";
+    const ts = extractFormattedTimestamps(text);
+    return { text, ip, ts };
+  });
+});
+
+/**
  * 复制当前展示的全部日志内容。
  * @author Silence
  * @created 2026-12-07
  */
 async function copyAllLines(): Promise<void> {
-  if (lines.value.length === 0) return;
+  if (renderedLines.value.length === 0) return;
   try {
-    await navigator.clipboard.writeText(lines.value.join("\n"));
+    await navigator.clipboard.writeText(renderedLines.value.map((item) => item.text).join("\n"));
   } catch {
     // 忽略无剪贴板权限异常
   }
 }
+
+// [custom] 勾选“显示IP归属地”后，自动对当前展示日志中提取到的 IP 发起批量归属地查询
+watch(
+  [renderedLines, showIpGeo],
+  ([items, enabled]) => {
+    if (!enabled || items.length === 0) return;
+    const ips = collectUniqueIps(items.map((item) => item.ip));
+    if (ips.length > 0) {
+      void lookupIpGeo(ips);
+    }
+  },
+  { immediate: true },
+);
 
 watch(handle, (next) => {
   if (next) {
@@ -305,6 +409,12 @@ watch(handle, (next) => {
 watch(mode, (next) => {
   if (next === "history") {
     stopPolling();
+  }
+});
+
+watch(pollIntervalSec, () => {
+  if (polling.value) {
+    startPolling();
   }
 });
 
@@ -357,14 +467,19 @@ onBeforeUnmount(() => {
       </div>
 
       <FileText :size="13" class="shrink-0 text-muted-foreground" />
-      <select
+      <Select
         v-if="discoveredFiles.length > 0"
-        v-model="currentFile"
-        class="h-7 max-w-xs rounded border border-input bg-background px-2 font-mono text-xs outline-none focus:border-primary"
-        @change="mode === 'tail' && runTailOnce()"
-      >
-        <option v-for="file in discoveredFiles" :key="file" :value="file">{{ file }}</option>
-      </select>
+        :model-value="currentFile"
+        :options="discoveredFileOptions"
+        size="compact"
+        aria-label="选择日志文件"
+        trigger-class="h-7 max-w-xs font-mono text-xs"
+        content-class="max-w-lg font-mono"
+        @update:model-value="
+          currentFile = $event;
+          mode === 'tail' && runTailOnce();
+        "
+      />
       <input
         v-model="currentFile"
         type="text"
@@ -421,86 +536,109 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- 实时 tail 参数栏 -->
-    <div v-if="mode === 'tail'" class="flex shrink-0 flex-wrap items-center gap-2 text-xs">
-      <input
-        v-model="includePattern"
-        type="text"
-        placeholder="包含过滤（关键词或正则）"
-        class="h-7 w-40 rounded border border-input bg-background px-2 font-mono text-xs outline-none focus:border-primary"
-        @keydown.enter="runTailOnce()"
-      />
-      <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none">
-        <input v-model="isRegex" type="checkbox" class="size-3 accent-primary" />
-        包含正则
-      </label>
-      <input
-        v-model="excludePattern"
-        type="text"
-        placeholder="排除过滤（如 \.js|\.css|health）"
-        class="h-7 w-44 rounded border border-input bg-background px-2 font-mono text-xs outline-none focus:border-primary"
-        @keydown.enter="runTailOnce()"
-      />
-      <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none">
-        <input v-model="excludeRegex" type="checkbox" class="size-3 accent-primary" />
-        正则排除
-      </label>
-      <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none">
-        <input v-model="caseSensitive" type="checkbox" class="size-3 accent-primary" />
-        区分大小写
-      </label>
-      <label class="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-        行数
-        <input
-          v-model.number="tailLines"
-          type="number"
-          min="10"
-          max="2000"
-          step="50"
-          class="h-7 w-16 rounded border border-input bg-background px-1.5 text-right font-mono text-xs"
-        />
-      </label>
-      <select v-model.number="pollIntervalMs" class="h-7 rounded border border-input bg-background px-1.5 text-xs">
-        <option :value="1000">1 秒刷新</option>
-        <option :value="2000">2 秒刷新</option>
-        <option :value="5000">5 秒刷新</option>
-      </select>
-      <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none">
-        <input v-model="autoFollow" type="checkbox" class="size-3 accent-primary" />
-        自动滚底
-      </label>
-      <button
-        type="button"
-        class="inline-flex h-7 cursor-pointer items-center gap-1 rounded px-2.5 text-xs font-medium"
-        :class="
-          polling ? 'bg-amber-500/20 text-amber-500 border border-amber-500/40' : 'bg-primary text-primary-foreground'
-        "
-        :disabled="!currentFile.trim()"
-        @click="togglePolling()"
-      >
-        <Pause v-if="polling" :size="12" />
-        <Play v-else :size="12" />
-        {{ polling ? "暂停实时" : "开始实时" }}
-      </button>
-      <button
-        type="button"
-        class="inline-flex h-7 cursor-pointer items-center gap-1 rounded border border-primary/40 bg-primary/10 px-2 text-xs text-primary hover:bg-primary/20"
-        :disabled="!currentFile.trim() || !handle"
-        title="将当前过滤条件转为原生 tail -f 发送到 SSH 终端执行，并自动打开 IP 提取悬浮窗"
-        @click="runNativeTailInTerminal()"
-      >
-        <Terminal :size="12" />
-        终端 tail -f
-      </button>
-      <button
-        type="button"
-        class="inline-flex h-7 cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 text-xs hover:bg-accent"
-        :disabled="loading || !currentFile.trim()"
-        @click="runTailOnce()"
-      >
-        <RefreshCw :size="12" :class="{ 'animate-spin': loading }" />
-        刷新
-      </button>
+    <!-- 实时 tail 参数栏：搜索与排除各占一行的一半，下方为行数/自定义刷新秒数/操作按钮 -->
+    <div v-if="mode === 'tail'" class="flex shrink-0 flex-col gap-1.5 text-xs">
+      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div class="flex min-w-0 items-center gap-2">
+          <input
+            v-model="includePattern"
+            type="text"
+            placeholder="包含过滤（关键词或正则）"
+            class="h-7 min-w-0 flex-1 rounded border border-input bg-background px-2 font-mono text-xs outline-none focus:border-primary"
+            @keydown.enter="runTailOnce()"
+          />
+          <label
+            class="inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none"
+          >
+            <input v-model="isRegex" type="checkbox" class="size-3 accent-primary" />
+            包含正则
+          </label>
+        </div>
+        <div class="flex min-w-0 items-center gap-2">
+          <input
+            v-model="excludePattern"
+            type="text"
+            placeholder="排除过滤（如 \.js|\.css|health）"
+            class="h-7 min-w-0 flex-1 rounded border border-input bg-background px-2 font-mono text-xs outline-none focus:border-primary"
+            @keydown.enter="runTailOnce()"
+          />
+          <label
+            class="inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none"
+          >
+            <input v-model="excludeRegex" type="checkbox" class="size-3 accent-primary" />
+            正则排除
+          </label>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none">
+          <input v-model="caseSensitive" type="checkbox" class="size-3 accent-primary" />
+          区分大小写
+        </label>
+        <label class="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+          行数
+          <input
+            v-model.number="tailLines"
+            type="number"
+            min="10"
+            max="2000"
+            step="50"
+            class="h-7 w-16 rounded border border-input bg-background px-1.5 text-right font-mono text-xs"
+          />
+        </label>
+        <label
+          class="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
+          title="自定义自动刷新间隔（1 ~ 300 秒）"
+        >
+          刷新
+          <input
+            v-model.number="pollIntervalSec"
+            type="number"
+            min="1"
+            max="300"
+            step="1"
+            class="h-7 w-14 rounded border border-input bg-background px-1.5 text-right font-mono text-xs"
+          />
+          秒
+        </label>
+        <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none">
+          <input v-model="autoFollow" type="checkbox" class="size-3 accent-primary" />
+          自动滚底
+        </label>
+        <button
+          type="button"
+          class="inline-flex h-7 cursor-pointer items-center gap-1 rounded px-2.5 text-xs font-medium"
+          :class="
+            polling ? 'bg-amber-500/20 text-amber-500 border border-amber-500/40' : 'bg-primary text-primary-foreground'
+          "
+          :disabled="!currentFile.trim()"
+          @click="togglePolling()"
+        >
+          <Pause v-if="polling" :size="12" />
+          <Play v-else :size="12" />
+          {{ polling ? "暂停实时" : "开始实时" }}
+        </button>
+        <button
+          type="button"
+          class="inline-flex h-7 cursor-pointer items-center gap-1 rounded border border-primary/40 bg-primary/10 px-2 text-xs text-primary hover:bg-primary/20"
+          :disabled="!currentFile.trim() || !handle"
+          title="将当前过滤条件转为原生 tail -f 发送到 SSH 终端执行，并自动打开 IP 提取悬浮窗"
+          @click="runNativeTailInTerminal()"
+        >
+          <Terminal :size="12" />
+          终端 tail -f
+        </button>
+        <button
+          type="button"
+          class="inline-flex h-7 cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 text-xs hover:bg-accent"
+          :disabled="loading || !currentFile.trim()"
+          @click="runTailOnce()"
+        >
+          <RefreshCw :size="12" :class="{ 'animate-spin': loading }" />
+          刷新
+        </button>
+      </div>
     </div>
 
     <!-- 历史正则搜索参数栏 -->
@@ -522,6 +660,14 @@ onBeforeUnmount(() => {
       <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none">
         <input v-model="historyCaseSensitive" type="checkbox" class="size-3 accent-primary" />
         区分大小写
+      </label>
+      <!-- [custom] 历史搜索结果去除 grep -n 自带的文件行号前缀 -->
+      <label
+        class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground select-none"
+        title="去除历史搜索结果行首自带的文件行号前缀（如 123: 或 123-）"
+      >
+        <input v-model="stripHistoryLineNumber" type="checkbox" class="size-3 accent-primary" />
+        去除搜索记录的行号
       </label>
       <label class="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
         前
@@ -562,6 +708,39 @@ onBeforeUnmount(() => {
         <Search :size="12" />
         搜索历史
       </button>
+    </div>
+
+    <!-- [custom] 实时查看与历史搜索共用的显示 IP 归属地与时间戳正则提取转换栏 -->
+    <div class="flex shrink-0 flex-wrap items-center gap-2 text-xs">
+      <label
+        class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground select-none hover:bg-accent hover:text-foreground"
+        :class="showIpGeo ? 'border-primary/40 text-primary' : ''"
+        title="勾选后自动提取每行日志中的 IP 并在行首显示归属地"
+      >
+        <input v-model="showIpGeo" type="checkbox" class="size-3 accent-primary" />
+        显示IP归属地
+      </label>
+      <span class="shrink-0 text-[11px] text-muted-foreground">时间戳提取转换</span>
+      <input
+        v-model="timestampPattern"
+        type="text"
+        spellcheck="false"
+        placeholder="正则提取时间戳（如 [timestamp]=(\d{10,13})），自动转为 YYYY-MM-DD HH:mm:ss 显示到行尾"
+        class="h-7 min-w-64 flex-1 rounded border bg-background px-2 font-mono text-xs outline-none focus:border-primary"
+        :class="compiledTimestampRegex.err ? 'border-destructive' : 'border-input'"
+      />
+      <button
+        v-if="!timestampPattern"
+        type="button"
+        class="h-7 shrink-0 cursor-pointer rounded border border-border bg-background px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+        title="快速填入示例正则 [timestamp]=(\d{10,13})"
+        @click="timestampPattern = '[timestamp]=(\\d{10,13})'"
+      >
+        填入示例
+      </button>
+      <span v-if="compiledTimestampRegex.err" class="text-[11px] text-destructive">
+        {{ compiledTimestampRegex.err }}
+      </span>
     </div>
 
     <!-- 网站日志历史搜索记录抽屉 -->
@@ -654,13 +833,24 @@ onBeforeUnmount(() => {
         {{ loading ? "正在读取日志..." : "暂无日志内容，选择日志文件后点击“开始实时”或“搜索历史”" }}
       </div>
       <div
-        v-for="(line, idx) in lines"
+        v-for="(item, idx) in renderedLines"
         :key="idx"
         class="border-b border-white/5 py-0.5 hover:bg-white/5"
         :class="wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'"
       >
         <span class="mr-2 inline-block w-8 select-none text-right text-zinc-500">{{ idx + 1 }}</span
-        >{{ line }}
+        ><span
+          v-if="showIpGeo && item.ip"
+          class="mr-2 inline-block rounded bg-sky-500/15 px-1.5 py-0.2 text-[10px] text-sky-300"
+          :title="`IP: ${item.ip}`"
+          >[{{ ipLocationOf(item.ip) }}]</span
+        >{{ item.text
+        }}<span
+          v-if="item.ts"
+          class="ml-2 inline-block rounded bg-emerald-500/15 px-1.5 py-0.2 text-[10px] text-emerald-400"
+        >
+          [{{ item.ts }}]
+        </span>
       </div>
     </div>
 
@@ -668,7 +858,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="historyMenu"
-        class="fixed z-50 w-44 rounded-md border border-border bg-popover p-1 text-xs shadow-xl"
+        class="fixed z-50 w-44 rounded-md border border-border bg-card p-1 text-xs text-card-foreground shadow-xl"
         :style="{ left: `${historyMenu.x}px`, top: `${historyMenu.y}px` }"
         @click.stop
       >

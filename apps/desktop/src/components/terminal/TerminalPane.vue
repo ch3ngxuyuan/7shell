@@ -324,6 +324,8 @@ let unregisterBuffer: (() => void) | undefined;
 let osc7: { dispose: () => void } | undefined;
 let observer: ResizeObserver | undefined;
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+// [custom] 卸载时取消待执行的帧合批与高亮节流定时器
+let cleanupWriteTimers: (() => void) | undefined;
 /** The last size the backend was told, so a debounced fit that changed nothing says nothing. */
 let announced = { columns: 0, rows: 0 };
 let probe: CanvasRenderingContext2D | null | undefined;
@@ -904,16 +906,110 @@ onMounted(() => {
     },
   });
 
+  // [custom] 高频实时日志输出自适应按帧合批与高亮节流，防止海量输出阻塞渲染线程
+  let pendingWrites: Uint8Array[] = [];
+  let pendingWriteBytes = 0;
+  let writeFlushTimer: number | null = null;
+  let burstWindowStart = 0;
+  let burstChunkCount = 0;
+  let highlightPendingFrom: number | null = null;
+  let highlightPendingTo = 0;
+  let highlightTimer: number | null = null;
+  const MAX_PENDING_WRITE_BYTES = 4 * 1024 * 1024;
+  const KEEP_RECENT_WRITE_BYTES = 1024 * 1024;
+  const BURST_DIRECT_LIMIT = 4;
+  cleanupWriteTimers = () => {
+    if (writeFlushTimer !== null) {
+      window.cancelAnimationFrame(writeFlushTimer);
+      writeFlushTimer = null;
+    }
+    if (highlightTimer !== null) {
+      window.clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+    pendingWrites = [];
+    pendingWriteBytes = 0;
+  };
+
+  const scheduleHighlightFlush = (from: number, to: number): void => {
+    if (compiledHighlights.value.length === 0) return;
+    highlightPendingFrom = highlightPendingFrom === null ? from : Math.min(highlightPendingFrom, from);
+    highlightPendingTo = Math.max(highlightPendingTo, to);
+    if (highlightTimer !== null) return;
+    highlightTimer = window.setTimeout(() => {
+      highlightTimer = null;
+      const start = highlightPendingFrom;
+      const end = highlightPendingTo;
+      highlightPendingFrom = null;
+      highlightPendingTo = 0;
+      if (start !== null) {
+        applyHighlights(start, end);
+      }
+    }, 100);
+  };
+
+  const mergePendingChunks = (): Uint8Array => {
+    if (pendingWrites.length === 1) {
+      const only = pendingWrites[0]!;
+      pendingWrites = [];
+      pendingWriteBytes = 0;
+      return only;
+    }
+    const merged = new Uint8Array(pendingWriteBytes);
+    let offset = 0;
+    for (const chunk of pendingWrites) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    pendingWrites = [];
+    pendingWriteBytes = 0;
+    return merged;
+  };
+
+  const dispatchWrite = (chunk: Uint8Array): void => {
+    const hasHighlights = compiledHighlights.value.length > 0;
+    if (!hasHighlights) {
+      instance.write(decodeOutput(chunk));
+      return;
+    }
+    const startLine = instance.buffer.active.baseY + instance.buffer.active.cursorY;
+    instance.write(decodeOutput(chunk), () => {
+      const buffer = instance.buffer.active;
+      scheduleHighlightFlush(startLine, buffer.baseY + buffer.cursorY);
+    });
+  };
+
   /** Bytes for this screen, whichever connection is behind it: the screen outlives one shell. */
   const sink = (bytes: Uint8Array): void => {
     completionOutput();
-    // Once xterm has parsed the chunk, the lines it produced are in the buffer. The cursor says
-    // where they landed; the callback is what makes that a range rather than a guess.
-    const startLine = instance.buffer.active.baseY + instance.buffer.active.cursorY;
-    instance.write(decodeOutput(bytes), () => {
-      const buffer = instance.buffer.active;
-      applyHighlights(startLine, buffer.baseY + buffer.cursorY);
-    });
+    const now = performance.now();
+    if (now - burstWindowStart > 32) {
+      burstWindowStart = now;
+      burstChunkCount = 0;
+    }
+    burstChunkCount += 1;
+    // 普通交互或低频输出直写（零延迟）；单帧内高频洪峰自动切换为 rAF 合批写入
+    if (pendingWrites.length === 0 && burstChunkCount <= BURST_DIRECT_LIMIT) {
+      dispatchWrite(bytes);
+      return;
+    }
+    pendingWrites.push(bytes);
+    pendingWriteBytes += bytes.byteLength;
+    // 极端日志洪峰下防止未消费缓冲无限膨胀导致 WebView 卡死
+    if (pendingWriteBytes > MAX_PENDING_WRITE_BYTES) {
+      while (pendingWrites.length > 1 && pendingWriteBytes > KEEP_RECENT_WRITE_BYTES) {
+        const dropped = pendingWrites.shift()!;
+        pendingWriteBytes -= dropped.byteLength;
+      }
+    }
+    if (writeFlushTimer === null) {
+      writeFlushTimer = window.requestAnimationFrame(() => {
+        writeFlushTimer = null;
+        if (pendingWrites.length > 0) {
+          dispatchWrite(mergePendingChunks());
+        }
+      });
+    }
   };
 
   /** Both trackers of the line somebody is typing belong to one shell at a time. */
@@ -1168,6 +1264,7 @@ onBeforeUnmount(() => {
   if (resizeTimer !== undefined) {
     clearTimeout(resizeTimer);
   }
+  cleanupWriteTimers?.();
   document.removeEventListener("pointerdown", onDocumentPointerDown, true);
   window.removeEventListener("pointerup", onWindowPointerUp);
   selectionRelease?.dispose();
@@ -1336,7 +1433,22 @@ onBeforeUnmount(() => {
  *    up as a black frame around a light terminal.
  */
 .terminal-surface :deep(.xterm) {
-  padding: var(--terminal-padding-y, 10px) var(--terminal-padding-x, 12px);
+  height: 100%;
+  box-sizing: border-box;
+  /* [custom] 右侧留白设为 0，由 xterm 滚动条贴齐右边缘，既消除偏移又保持滚动条位于可交互区域内 */
+  padding: var(--terminal-padding-y, 10px) 0 var(--terminal-padding-y, 10px) var(--terminal-padding-x, 12px);
+}
+
+/* [custom] 确保 xterm 6.0 垂直滚动条始终位于最上层且可被鼠标悬停与拖拽 */
+.terminal-surface :deep(.xterm-scrollable-element > .scrollbar.vertical) {
+  z-index: 20 !important;
+  pointer-events: auto !important;
+}
+
+.terminal-surface :deep(.xterm-scrollable-element > .scrollbar.vertical:hover),
+.terminal-surface :deep(.xterm-scrollable-element > .scrollbar.vertical.visible) {
+  opacity: 1 !important;
+  pointer-events: auto !important;
 }
 
 .terminal-surface :deep(.xterm),

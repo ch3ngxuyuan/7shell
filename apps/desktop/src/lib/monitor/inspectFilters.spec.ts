@@ -15,6 +15,7 @@ import {
   filterListeners,
   filterProcesses,
   isLocalhostAddress,
+  sortConnections,
 } from "@/lib/monitor/inspectFilters";
 import type { ProcessRow } from "@/lib/monitor/processes";
 import type { ListenerRow } from "@/lib/monitor/sockets";
@@ -165,5 +166,34 @@ describe("filterConnections", () => {
       (ip) => (ip === "198.51.100.88" ? "中国·广东省·深圳市 电信" : "中国·北京市 联通"),
     );
     expect(matched.map((r) => r.peerAddress)).toEqual(["198.51.100.88"]);
+  });
+
+  it("支持按对端 IP 数值与接收流量排序，且空流量始终排末尾", () => {
+    const sample = [
+      connectionRow({ peerAddress: "10.0.0.10", receivedBytes: 2048 }),
+      connectionRow({ peerAddress: "10.0.0.2", receivedBytes: null }),
+      connectionRow({ peerAddress: "10.0.0.1", receivedBytes: 8192 }),
+    ];
+
+    expect(sortConnections(sample, "peer", false).map((r) => r.peerAddress)).toEqual([
+      "10.0.0.1",
+      "10.0.0.2",
+      "10.0.0.10",
+    ]);
+    expect(sortConnections(sample, "peer", true).map((r) => r.peerAddress)).toEqual([
+      "10.0.0.10",
+      "10.0.0.2",
+      "10.0.0.1",
+    ]);
+    expect(sortConnections(sample, "received", true).map((r) => r.peerAddress)).toEqual([
+      "10.0.0.1",
+      "10.0.0.10",
+      "10.0.0.2",
+    ]);
+    expect(sortConnections(sample, "received", false).map((r) => r.peerAddress)).toEqual([
+      "10.0.0.10",
+      "10.0.0.1",
+      "10.0.0.2",
+    ]);
   });
 });

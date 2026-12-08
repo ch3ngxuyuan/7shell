@@ -25,8 +25,9 @@ import {
 } from "@lucide/vue";
 import { computed, onMounted, ref } from "vue";
 
+import Select, { type SelectOption } from "@/components/ui/Select.vue";
 import { formatSize } from "@/lib/files/format";
-import { mbpsToBytesPerSec, useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
+import { DEFAULT_IP_LOOKUP_URL_TEMPLATE, mbpsToBytesPerSec, useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
 import { useIpGeo } from "@/lib/monitor/ipGeo";
 
 const {
@@ -34,11 +35,13 @@ const {
   alertThresholds,
   hideSessionEndpoint,
   highlightBlacklistedIpRed,
+  ipLookupUrlTemplate,
   defaultBandwidthMbps,
   setDefaultBandwidthMbps,
   setAlertThresholds,
   setHideSessionEndpoint,
   setHighlightBlacklistedIpRed,
+  setIpLookupUrlTemplate,
   toggleChartMode,
 } = useHostBandwidth();
 
@@ -394,9 +397,10 @@ async function confirmPendingRemarkDelete(): Promise<void> {
       </div>
       <label class="flex cursor-pointer items-center justify-between gap-4 pt-1">
         <div>
-          <div class="text-xs font-medium text-foreground">隐藏会话列表的主机用户与 IP 地址</div>
+          <div class="text-xs font-medium text-foreground">隐藏用户与主机地址</div>
           <div class="text-[11px] text-muted-foreground">
-            开启后，左侧会话列表仅显示会话名称，不展示下方的 user@ip:port 信息（适合录屏或演示保护隐私）
+            开启后，隐藏会话列表、主机监控、终端底部状态栏、标签页及独立窗口标题中的用户与主机
+            IP/地址（适合录屏或演示保护隐私）
           </div>
         </div>
         <input
@@ -420,6 +424,31 @@ async function confirmPendingRemarkDelete(): Promise<void> {
           @change="setHighlightBlacklistedIpRed(($event.target as HTMLInputElement).checked)"
         />
       </label>
+      <!-- [custom] 在线 IP 归属地浏览器查询链接模板配置 -->
+      <div class="space-y-1.5 border-t border-border/60 pt-2.5">
+        <div class="text-xs font-medium text-foreground">在线 IP 查询链接模板（默认浏览器打开）</div>
+        <div class="text-[11px] text-muted-foreground">
+          在终端实时 IP 提取窗口右键“在线查询归属地”时使用默认浏览器打开，使用
+          <code class="rounded bg-muted px-1 font-mono">{ip}</code> 作为 IP 占位符。
+        </div>
+        <div class="flex items-center gap-2">
+          <input
+            type="text"
+            spellcheck="false"
+            :value="ipLookupUrlTemplate"
+            :placeholder="DEFAULT_IP_LOOKUP_URL_TEMPLATE"
+            class="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 font-mono text-xs outline-none focus:border-primary"
+            @change="setIpLookupUrlTemplate(($event.target as HTMLInputElement).value)"
+          />
+          <button
+            type="button"
+            class="h-8 shrink-0 cursor-pointer rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+            @click="setIpLookupUrlTemplate(DEFAULT_IP_LOOKUP_URL_TEMPLATE)"
+          >
+            恢复默认
+          </button>
+        </div>
+      </div>
     </section>
 
     <!-- 2. CPU / 内存 / 硬盘告警阈值设置 -->
@@ -620,15 +649,21 @@ async function confirmPendingRemarkDelete(): Promise<void> {
               class="h-7 w-full rounded border border-input bg-background pr-2 pl-6 text-xs outline-none focus:border-primary"
             />
           </label>
-          <select
-            v-model="remarkSort"
-            class="h-7 rounded border border-input bg-background px-2 text-xs outline-none focus:border-primary"
-          >
-            <option value="added-asc">按添加顺序（旧→新）</option>
-            <option value="added-desc">按添加顺序（新→旧）</option>
-            <option value="ip-asc">按 IP 升序</option>
-            <option value="ip-desc">按 IP 降序</option>
-          </select>
+          <Select
+            :model-value="remarkSort"
+            :options="
+              [
+                { value: 'added-asc', label: '按添加顺序（旧→新）' },
+                { value: 'added-desc', label: '按添加顺序（新→旧）' },
+                { value: 'ip-asc', label: '按 IP 升序' },
+                { value: 'ip-desc', label: '按 IP 降序' },
+              ] as readonly SelectOption[]
+            "
+            size="compact"
+            aria-label="备注排序方式"
+            trigger-class="h-7 min-w-36 text-xs"
+            @update:model-value="remarkSort = $event as typeof remarkSort"
+          />
           <button
             v-if="selectedRemarkKeys.length > 0"
             type="button"

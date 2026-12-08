@@ -233,6 +233,7 @@ function formatLocalTime(now: Date): string {
 
 const visible = ref(false);
 const paused = ref(false);
+const dockedBottom = ref(false);
 const excludePrivate = ref(true);
 const listenAllTerminals = ref(false);
 const targetHandle = ref<string | null>(null);
@@ -401,9 +402,38 @@ const recordMap = new Map<string, ExtractedIpRecord>();
 const decoders = new Map<string, TextDecoder>();
 const lineRemainders = new Map<string, string>();
 const pendingGeoIps = new Set<string>();
+// [custom] 高频日志行有界异步分片队列，防止海量实时输出时同步正则扫描阻塞 UI 线程
+const pendingLinesQueue: string[] = [];
+const MAX_QUEUED_LINES = 4000;
+const PROCESS_BATCH_LINES = 250;
+let queueDrainTimer: number | null = null;
 let dirty = false;
 let flushTimer: number | null = null;
 let unsubscribeBus: (() => void) | null = null;
+
+/**
+ * 分片消费待解析的日志行队列，单次最多处理 250 行以避免海量日志输出卡顿。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function scheduleQueueDrain(): void {
+  if (queueDrainTimer !== null) return;
+  queueDrainTimer = window.setTimeout(() => {
+    queueDrainTimer = null;
+    const batch = pendingLinesQueue.splice(0, PROCESS_BATCH_LINES);
+    const forwarded: string[] = [];
+    for (const line of batch) {
+      ingestLine(line);
+      forwarded.push(line);
+    }
+    if (forwarded.length > 0 && !isDetachedRuntime && hasActiveDetachedPeer()) {
+      syncChannel?.postMessage({ kind: "ingest", lines: forwarded });
+    }
+    if (pendingLinesQueue.length > 0) {
+      scheduleQueueDrain();
+    }
+  }, 16);
+}
 
 /**
  * 定时批量刷新提取结果到 Vue 响应式数组，并批量触发本地双库 IP 归属地查询。
@@ -505,15 +535,17 @@ function handleTerminalChunk(handle: string, bytes: Uint8Array): void {
   // 防止超长无换行输出撑爆行缓冲
   lineRemainders.set(handle, remainder.length > 4096 ? remainder.slice(-1024) : remainder);
 
-  const nonEmpty: string[] = [];
   for (const line of lines) {
     if (line.trim()) {
-      ingestLine(line);
-      nonEmpty.push(line);
+      pendingLinesQueue.push(line);
     }
   }
-  if (nonEmpty.length > 0 && hasActiveDetachedPeer()) {
-    syncChannel?.postMessage({ kind: "ingest", lines: nonEmpty });
+  // 极端洪峰时优先保留最新日志行，防止队列无限堆积
+  if (pendingLinesQueue.length > MAX_QUEUED_LINES) {
+    pendingLinesQueue.splice(0, pendingLinesQueue.length - MAX_QUEUED_LINES);
+  }
+  if (pendingLinesQueue.length > 0) {
+    scheduleQueueDrain();
   }
 }
 
@@ -585,6 +617,7 @@ export function clearTerminalIpExtractor(): void {
   recordMap.clear();
   lineRemainders.clear();
   pendingGeoIps.clear();
+  pendingLinesQueue.length = 0;
   records.value = [];
   totalMatchedLines.value = 0;
   dirty = false;
@@ -601,6 +634,7 @@ export function useTerminalIpExtractor() {
   return {
     visible,
     paused,
+    dockedBottom,
     excludePrivate,
     listenAllTerminals,
     targetHandle,

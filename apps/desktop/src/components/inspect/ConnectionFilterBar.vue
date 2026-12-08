@@ -12,6 +12,7 @@ import { Search, X } from "@lucide/vue";
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 
+import Select, { type SelectOption } from "@/components/ui/Select.vue";
 import { createConnectionFilter, hasConnectionFilter, type ConnectionFilter } from "@/lib/monitor/inspectFilters";
 
 const props = defineProps<{
@@ -129,15 +130,17 @@ function clearAll(): void {
       />
     </div>
 
-    <select
-      :value="modelValue.state"
+    <Select
+      :model-value="modelValue.state"
+      :options="[
+        { value: '', label: labels.state },
+        ...stateOptions.map((s): SelectOption => ({ value: s, label: s })),
+      ]"
+      size="compact"
       :aria-label="labels.stateAria"
-      class="rounded-md border border-border bg-background px-2 py-1 font-mono text-xs focus:outline-none"
-      @change="updateField('state', ($event.target as HTMLSelectElement).value)"
-    >
-      <option value="">{{ labels.state }}</option>
-      <option v-for="state in stateOptions" :key="state" :value="state">{{ state }}</option>
-    </select>
+      trigger-class="h-[26px] min-w-24 font-mono text-xs"
+      @update:model-value="updateField('state', $event)"
+    />
 
     <label
       class="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs text-muted-foreground select-none hover:bg-accent/50 hover:text-foreground"

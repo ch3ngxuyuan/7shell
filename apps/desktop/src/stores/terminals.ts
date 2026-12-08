@@ -2016,6 +2016,119 @@ export const useTerminalsStore = defineStore("terminals", () => {
     }
   }
 
+  // [custom] 记住移交到外部独立窗口的会话元数据，便于独立窗口一键返回主窗口时无缝还原
+  const detachedSessions = new Map<string, Session>();
+
+  /**
+   * [custom] 关闭终端下方的文件管理面板但不关闭后端 SFTP 会话（用于弹出到系统级外部独立窗口后无缝交接）。
+   * @author Silence
+   * @created 2026-12-08
+   */
+  function detachPanelToExternal(tab: TerminalTab): void {
+    const handle = tab.panel?.handle;
+    tab.panel = null;
+    if (handle) {
+      detachedSessions.set(handle, tab.session);
+      files.forgetLocal(handle);
+    }
+  }
+
+  /**
+   * [custom] 从主窗口移除指定标签页但不关闭后端会话句柄（用于弹出到系统级外部独立窗口后保留连接）。
+   * @author Silence
+   * @created 2026-12-08
+   */
+  function detachTabToExternal(id: string): void {
+    const tab = tabs.value.find((entry) => entry.id === id);
+    if (!tab) return;
+    if (tab.kind === "files" && tab.handle) {
+      detachedSessions.set(tab.handle, tab.session);
+      files.forgetLocal(tab.handle);
+    } else if (tab.kind === "terminal" && tab.handle) {
+      detachedSessions.set(tab.handle, tab.session);
+    }
+    forget(id);
+  }
+
+  /**
+   * [custom] 从外部独立窗口接回文件管理 SFTP 会话到主窗口（支持停靠回终端底部或恢复为独立标签页）。
+   * @author Silence
+   * @created 2026-12-08
+   */
+  async function reattachFilesFromExternal(
+    handle: string,
+    sessionId: string,
+    path: string,
+    target: "bottom" | "tab",
+  ): Promise<string | null> {
+    if (!handle) return null;
+    const savedSession =
+      detachedSessions.get(handle) ?? terminalTabs.value.find((t) => t.session.id === sessionId)?.session ?? null;
+    await files.adoptHandle(handle, sessionId || savedSession?.id || handle, path);
+
+    if (target === "bottom") {
+      const owner =
+        terminalTabs.value.find((t) => t.session.id === (savedSession?.id ?? sessionId)) ??
+        terminalTabs.value.find((t) => t.handle !== null) ??
+        null;
+      if (owner) {
+        owner.panelPlacement = "bottom";
+        owner.panel = { handle, status: "open", failure: null };
+        activate(owner.id);
+        return owner.id;
+      }
+    }
+
+    if (!savedSession) return null;
+    const existing = tabs.value.find((t): t is FilesTab => t.kind === "files" && t.handle === handle);
+    if (existing) {
+      activate(existing.id);
+      return existing.id;
+    }
+    const id = crypto.randomUUID();
+    addTab({
+      kind: "files",
+      id,
+      session: savedSession,
+      handle,
+      status: "open",
+      failure: null,
+      packed: true,
+      origin: "manual",
+    });
+    return id;
+  }
+
+  /**
+   * [custom] 从外部独立窗口接回终端 SSH 会话到主窗口标签栏（不中断底层连接）。
+   * @author Silence
+   * @created 2026-12-08
+   */
+  function reattachTerminalFromExternal(handle: string): string | null {
+    if (!handle) return null;
+    const existing = terminalTabs.value.find((t) => t.handle === handle);
+    if (existing) {
+      activate(existing.id);
+      return existing.id;
+    }
+    const savedSession = detachedSessions.get(handle);
+    if (!savedSession) return null;
+    const id = crypto.randomUUID();
+    const tab: TerminalTab = {
+      kind: "terminal",
+      id,
+      session: savedSession,
+      handle,
+      status: "open",
+      failure: null,
+      panel: null,
+      panelPlacement: preferences.terminalPanelPlacement,
+      commandPlacement: preferences.terminalCommandPanelPlacement,
+    };
+    addTab(tab);
+    return id;
+  }
+
   /** The handles through which a tab is drawing a file browser, whichever half of the mode it is. */
   function browserHandleOf(tab: WorkspaceTab): string | null {
     if (tab.kind === "files") {
@@ -2816,6 +2929,10 @@ export const useTerminalsStore = defineStore("terminals", () => {
     openPanel,
     closePanel,
     togglePanel,
+    detachPanelToExternal,
+    detachTabToExternal,
+    reattachFilesFromExternal,
+    reattachTerminalFromExternal,
     browserHandleOf,
     followDirectory,
     shellDirectory,

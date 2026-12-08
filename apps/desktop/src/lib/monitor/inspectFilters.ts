@@ -309,3 +309,71 @@ export function describeSocketState(state: string): { short: string; detail: str
   const key = state.trim().toUpperCase();
   return SOCKET_STATE_DESC[key] ?? { short: "", detail: state || "未知状态" };
 }
+
+/** 网络连接列表支持的排序字段。 */
+export type ConnectionSortKey = "peer" | "received" | "sent" | "port";
+
+/**
+ * 将 IPv4 字符串解析为 32 位无符号整数以便自然排序，非 IPv4 返回 null。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function parseIpv4Number(raw: string): number | null {
+  const cleaned = raw.trim().replace(/^::ffff:/i, "");
+  const parts = cleaned.split(".");
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    acc = acc * 256 + n;
+  }
+  return acc >>> 0;
+}
+
+/**
+ * 比较两个对端 IP 地址（IPv4 按数值升序，IPv6 排在 IPv4 后按字典序）。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function comparePeerIp(a: string, b: string): number {
+  const na = parseIpv4Number(a);
+  const nb = parseIpv4Number(b);
+  if (na !== null && nb !== null) return na - nb;
+  if (na !== null) return -1;
+  if (nb !== null) return 1;
+  return a.localeCompare(b);
+}
+
+/**
+ * 按指定列对网络连接列表排序（支持按对端 IP、接收字节、发送字节、端口排序；null 流量值始终排末尾）。
+ * @author Silence
+ * @created 2026-12-07
+ */
+export function sortConnections(
+  rows: readonly SocketRow[],
+  key: ConnectionSortKey | null,
+  descending: boolean,
+): SocketRow[] {
+  if (!key) {
+    return [...rows];
+  }
+  const factor = descending ? -1 : 1;
+  return [...rows].sort((a, b) => {
+    if (key === "peer") {
+      return comparePeerIp(a.peerAddress, b.peerAddress) * factor || a.peerPort - b.peerPort;
+    }
+    if (key === "port") {
+      return (a.peerPort - b.peerPort) * factor || comparePeerIp(a.peerAddress, b.peerAddress);
+    }
+    const va = key === "received" ? a.receivedBytes : a.sentBytes;
+    const vb = key === "received" ? b.receivedBytes : b.sentBytes;
+    if (va === null && vb === null) {
+      return comparePeerIp(a.peerAddress, b.peerAddress);
+    }
+    if (va === null) return 1;
+    if (vb === null) return -1;
+    return (va - vb) * factor || comparePeerIp(a.peerAddress, b.peerAddress);
+  });
+}

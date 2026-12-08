@@ -97,6 +97,10 @@ pub fn run() {
             }
 
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // [custom] 仅主窗口应用“最小化到托盘 / 退出确认”策略，外部独立子窗口直接关闭
+                if window.label() != "main" {
+                    return;
+                }
                 let action = match window.try_state::<state::ShellState>() {
                     Some(shell_state) => close::close_action(
                         shell_state.quit_approved(),
@@ -129,19 +133,29 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.emit("quit-requested", ());
                     }
-                    close::CloseAction::Close => {}
+                    close::CloseAction::Close => {
+                        // [custom] 主窗口真正关闭时一并销毁所有外部独立窗口，防止事件循环驻留导致进程残留
+                        let app_handle = window.app_handle().clone();
+                        for (label, other) in app_handle.webview_windows() {
+                            if label != "main" {
+                                let _ = other.destroy();
+                            }
+                        }
+                    }
                 }
             }
 
             // On the way out, tell the servers we are leaving rather than letting the sockets time
             // out. Fire and forget: closing the window must not wait for the network.
             if let tauri::WindowEvent::Destroyed = event
+                && window.label() == "main"
                 && let Some(shell_state) = window.try_state::<state::ShellState>()
             {
                 let core: Arc<Core> = shell_state.core_arc();
                 let mcp = shell_state.mcp_arc();
                 let mcp_client = shell_state.mcp_client_arc();
                 let ai = shell_state.ai_arc();
+                let app_handle = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     // First, because it is the one thing that might still be producing: a run whose
                     // window is gone is cancelled here rather than left to finish against a
@@ -154,7 +168,8 @@ pub fn run() {
                     // The external servers were opened with this window's vault; nothing is left to
                     // read their answers, so the sessions go too.
                     mcp_client.shutdown();
-                    core.close_all().await
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), core.close_all()).await;
+                    app_handle.exit(0);
                 });
             }
         })
@@ -260,6 +275,11 @@ pub fn run() {
             commands::monitor::monitor_process_detail,
             commands::monitor::monitor_sockets,
             ip_geo::geo_lookup_batch,
+            // [custom] 在线接口查询、本地三库明细查询与默认浏览器打开外部 IP 查询页
+            ip_geo::geo_lookup_online,
+            ip_geo::geo_lookup_all_local,
+            ip_geo::geo_open_external_url,
+            ip_geo::geo_export_text_file,
             ip_geo::geo_remark_list,
             ip_geo::geo_remark_set,
             host_security_commands::host_firewall_status,

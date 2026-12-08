@@ -18,10 +18,12 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use encoding_rs::GBK;
 use maxminddb::geoip2;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tauri_plugin_dialog::DialogExt as _;
 
 /// 允许通过环境变量覆盖本地 GeoIP 数据库目录。
 const GEOIP_DIR_OVERRIDE: &str = "SEVENSHELL_GEOIP_DIR";
@@ -35,7 +37,7 @@ const XDB_VECTOR_INDEX_COLS: usize = 256;
 const XDB_VECTOR_INDEX_BYTES: usize = XDB_VECTOR_INDEX_COLS * XDB_VECTOR_INDEX_COLS * XDB_VECTOR_INDEX_SIZE;
 const XDB_SEGMENT_INDEX_SIZE: usize = 14;
 
-/// 批量归属地查询响应结构，同时携带当前双库加载状态与存放目录，方便前端展示提示。
+/// 批量归属地查询响应结构，同时携带当前离线库加载状态与存放目录，方便前端展示提示。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeoLookupBatchResult {
@@ -45,8 +47,147 @@ pub struct GeoLookupBatchResult {
     pub has_xdb: bool,
     /// 是否已加载 `.mmdb`（如 `GeoLite2-City.mmdb`）
     pub has_mmdb: bool,
+    /// 是否已加载 QQ 纯真数据库 `qqwry.dat`
+    pub has_qqwry: bool,
     /// 推荐存放数据库文件的目录路径（`<config_dir>/geoip`）
     pub geoip_dir: String,
+}
+
+/// 纯 Rust 全内存 QQ 纯真 IP 数据库（`qqwry.dat`）查询器。
+///
+/// 采用标准纯真二进制索引结构：8 字节头（首/末索引偏移）+ 7 字节定长索引表 + 0x01/0x02 重定向记录区，
+/// 使用 GBK 解码并自动清洗 `CZ88.NET` 占位符。
+/// @author Silence
+/// @created 2026-12-07
+struct QqwrySearcher {
+    buffer: Vec<u8>,
+    first_index: usize,
+    index_count: usize,
+}
+
+impl QqwrySearcher {
+    /// 从字节切片构造纯真数据库查询器并校验索引边界。
+    /// @author Silence
+    /// @created 2026-12-07
+    fn from_bytes(buffer: Vec<u8>) -> Option<Self> {
+        if buffer.len() < 8 {
+            return None;
+        }
+        let first_index = read_u32_le(&buffer, 0)? as usize;
+        let last_index = read_u32_le(&buffer, 4)? as usize;
+        if last_index < first_index || last_index + 7 > buffer.len() {
+            return None;
+        }
+        let index_count = (last_index - first_index) / 7 + 1;
+        Some(Self {
+            buffer,
+            first_index,
+            index_count,
+        })
+    }
+
+    /// 按 IPv4 整数执行纯真索引表二分查找，返回格式化后的归属地文本。
+    /// @author Silence
+    /// @created 2026-12-07
+    fn search_v4(&self, ip: Ipv4Addr) -> Option<String> {
+        if self.index_count == 0 {
+            return None;
+        }
+        let target = u32::from(ip);
+        let mut low = 0usize;
+        let mut high = self.index_count - 1;
+        let mut matched: Option<usize> = None;
+
+        while low <= high {
+            let mid = (low + high) / 2;
+            let idx_offset = self.first_index + mid * 7;
+            let start_ip = read_u32_le(&self.buffer, idx_offset)?;
+            if target < start_ip {
+                if mid == 0 {
+                    break;
+                }
+                high = mid - 1;
+            } else {
+                matched = Some(idx_offset);
+                low = mid + 1;
+            }
+        }
+
+        let idx_offset = matched?;
+        let record_offset = read_u24_le(&self.buffer, idx_offset + 4)?;
+        let end_ip = read_u32_le(&self.buffer, record_offset)?;
+        if target > end_ip {
+            return None;
+        }
+
+        let (country, area) = self.read_location(record_offset + 4)?;
+        format_qqwry_location(&country, &area)
+    }
+
+    /// 读取纯真记录区中的国家与地区（ISP）字段，支持模式 1（0x01）与模式 2（0x02）指针重定向。
+    /// @author Silence
+    /// @created 2026-12-07
+    fn read_location(&self, offset: usize) -> Option<(String, String)> {
+        let mode = *self.buffer.get(offset)?;
+        match mode {
+            0x01 => {
+                let redirect = read_u24_le(&self.buffer, offset + 1)?;
+                let inner_mode = *self.buffer.get(redirect)?;
+                if inner_mode == 0x02 {
+                    let country_offset = read_u24_le(&self.buffer, redirect + 1)?;
+                    let (country, _) = self.read_gbk_cstring(country_offset)?;
+                    let area = self.read_area(redirect + 4);
+                    Some((country, area))
+                } else {
+                    let (country, next_offset) = self.read_gbk_cstring(redirect)?;
+                    let area = self.read_area(next_offset);
+                    Some((country, area))
+                }
+            }
+            0x02 => {
+                let country_offset = read_u24_le(&self.buffer, offset + 1)?;
+                let (country, _) = self.read_gbk_cstring(country_offset)?;
+                let area = self.read_area(offset + 4);
+                Some((country, area))
+            }
+            _ => {
+                let (country, next_offset) = self.read_gbk_cstring(offset)?;
+                let area = self.read_area(next_offset);
+                Some((country, area))
+            }
+        }
+    }
+
+    /// 读取地区（运营商/明细）字段，兼容 0x01/0x02 重定向。
+    /// @author Silence
+    /// @created 2026-12-07
+    fn read_area(&self, offset: usize) -> String {
+        let Some(&mode) = self.buffer.get(offset) else {
+            return String::new();
+        };
+        if mode == 0x01 || mode == 0x02 {
+            let Some(redirect) = read_u24_le(&self.buffer, offset + 1) else {
+                return String::new();
+            };
+            if redirect == 0 {
+                return String::new();
+            }
+            self.read_gbk_cstring(redirect).map(|(s, _)| s).unwrap_or_default()
+        } else {
+            self.read_gbk_cstring(offset).map(|(s, _)| s).unwrap_or_default()
+        }
+    }
+
+    /// 从指定偏移读取以 `\0` 结尾的 GBK 字符串，返回解码后的文本与下一个字节偏移。
+    /// @author Silence
+    /// @created 2026-12-07
+    fn read_gbk_cstring(&self, offset: usize) -> Option<(String, usize)> {
+        let slice = self.buffer.get(offset..)?;
+        let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let (decoded, _, _) = GBK.decode(&slice[..len]);
+        let next = offset.saturating_add(len).saturating_add(1);
+        Some((decoded.into_owned(), next))
+    }
 }
 
 /// 纯 Rust 全内存 `ip2region.xdb`（v2）查询器，微秒级查询且无第三方解析库依赖。
@@ -134,19 +275,21 @@ impl FileStamp {
     }
 }
 
-/// 双库内存缓存容器，按需懒加载并在文件变动时热更新。
+/// 离线库内存缓存容器，按需懒加载并在文件变动时热更新（支持 ip2region.xdb + GeoLite2 mmdb + qqwry.dat）。
 #[derive(Default)]
 struct GeoDatabaseCache {
     xdb_stamp: Option<FileStamp>,
     xdb: Option<XdbSearcher>,
     mmdb_stamp: Option<FileStamp>,
     mmdb: Option<maxminddb::Reader<Vec<u8>>>,
+    qqwry_stamp: Option<FileStamp>,
+    qqwry: Option<QqwrySearcher>,
     remarks_stamp: Option<FileStamp>,
     remarks: HashMap<String, String>,
 }
 
 impl GeoDatabaseCache {
-    /// 同步磁盘上的 `.xdb` 与 `.mmdb` 文件状态，有新增或更新时自动重载。
+    /// 同步磁盘上的 `.xdb`、`.mmdb` 与 `qqwry.dat` 文件状态，有新增或更新时自动重载。
     /// @author Silence
     /// @created 2026-12-07
     fn refresh(&mut self, search_dirs: &[PathBuf]) {
@@ -170,6 +313,16 @@ impl GeoDatabaseCache {
             self.mmdb_stamp = next_mmdb_stamp;
         }
 
+        let qqwry_path = find_first_existing(search_dirs, &["qqwry.dat", "QQWry.dat", "qqwry_lastest.dat"]);
+        let next_qqwry_stamp = qqwry_path.as_deref().and_then(FileStamp::of);
+        if next_qqwry_stamp != self.qqwry_stamp {
+            self.qqwry = next_qqwry_stamp
+                .as_ref()
+                .and_then(|stamp| fs::read(&stamp.path).ok())
+                .and_then(QqwrySearcher::from_bytes);
+            self.qqwry_stamp = next_qqwry_stamp;
+        }
+
         if let Some(remarks_path) = resolve_remarks_path() {
             let next_remarks_stamp = FileStamp::of(&remarks_path);
             if next_remarks_stamp != self.remarks_stamp {
@@ -183,7 +336,7 @@ impl GeoDatabaseCache {
         }
     }
 
-    /// 使用双库互补策略查询单个公网 IP 的归属地。
+    /// 使用三库互补策略查询单个公网 IP 的归属地（ip2region -> GeoLite2 mmdb -> QQ 纯真 qqwry.dat）。
     /// @author Silence
     /// @created 2026-12-07
     fn lookup_public(&self, ip: IpAddr) -> Option<String> {
@@ -199,12 +352,16 @@ impl GeoDatabaseCache {
                     return Some(region.clone());
                 }
 
-                // 海外 IP 优先尝试 MaxMind mmdb，未命中时回退 ip2region
+                // 海外 IP 优先尝试 MaxMind mmdb，未命中时回退 ip2region，最后回退 QQ 纯真数据库
                 if let Some(mmdb_region) = self.lookup_mmdb(IpAddr::V4(v4)) {
                     return Some(mmdb_region);
                 }
 
-                xdb_formatted
+                if xdb_formatted.is_some() {
+                    return xdb_formatted;
+                }
+
+                self.qqwry.as_ref().and_then(|db| db.search_v4(v4))
             }
             IpAddr::V6(v6) => self.lookup_mmdb(IpAddr::V6(v6)),
         }
@@ -261,8 +418,254 @@ pub fn geo_lookup_batch(ips: Vec<String>) -> GeoLookupBatchResult {
         results,
         has_xdb: cache.xdb.is_some(),
         has_mmdb: cache.mmdb.is_some(),
+        has_qqwry: cache.qqwry.is_some(),
         geoip_dir: primary_dir.display().to_string(),
     }
+}
+
+#[derive(Deserialize)]
+struct PconlineResponse {
+    addr: Option<String>,
+    pro: Option<String>,
+    city: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IpApiResponse {
+    status: Option<String>,
+    country: Option<String>,
+    region_name: Option<String>,
+    city: Option<String>,
+    isp: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IpWhoisResponse {
+    success: Option<bool>,
+    country: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
+    connection: Option<IpWhoisConnection>,
+}
+
+#[derive(Deserialize)]
+struct IpWhoisConnection {
+    isp: Option<String>,
+}
+
+/// Tauri 命令：通过在线接口查询单个公网 IP 的归属地（依次尝试太平洋 IP 库、ip-api 中文接口与 ipwho.is）。
+/// @author Silence
+/// @created 2026-12-07
+#[tauri::command]
+pub async fn geo_lookup_online(ip: String) -> Result<String, String> {
+    let parsed = parse_normalized_ip(&ip).ok_or_else(|| "无效的 IP 地址".to_owned())?;
+    if is_loopback_ip(parsed) {
+        return Ok("本机".to_owned());
+    }
+    if is_private_or_local_ip(parsed) {
+        return Ok("内网".to_owned());
+    }
+
+    let ip_str = parsed.to_string();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent("7Shell/1.0")
+        .build()
+        .map_err(|error| error.to_string())?;
+
+    // 1. 优先尝试太平洋网络接口（IPv4 国内极速、中文省市+运营商）
+    if parsed.is_ipv4()
+        && let Ok(resp) = client
+            .get(format!("http://whois.pconline.com.cn/ipJson.jsp?ip={ip_str}&json=true"))
+            .send()
+            .await
+        && let Ok(bytes) = resp.bytes().await
+    {
+        let (decoded, _, _) = GBK.decode(&bytes);
+        if let Ok(parsed_pc) = serde_json::from_str::<PconlineResponse>(decoded.trim()) {
+            let addr = parsed_pc.addr.as_deref().map(str::trim).unwrap_or("");
+            if !addr.is_empty() && !addr.contains("未知") {
+                return Ok(addr.to_owned());
+            }
+            if let Some(joined) = join_location_parts(
+                [
+                    parsed_pc.pro.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    parsed_pc.city.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                ],
+                None,
+            ) {
+                return Ok(joined);
+            }
+        }
+    }
+
+    // 2. 回退 ip-api.com 中文接口（同时支持 IPv4 / IPv6 与海外地址）
+    if let Ok(resp) = client
+        .get(format!(
+            "http://ip-api.com/json/{ip_str}?lang=zh-CN&fields=status,country,regionName,city,isp"
+        ))
+        .send()
+        .await
+        && let Ok(bytes) = resp.bytes().await
+        && let Ok(body) = serde_json::from_slice::<IpApiResponse>(&bytes)
+        && body.status.as_deref() == Some("success")
+        && let Some(joined) = join_location_parts(
+            [
+                body.country.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                body.region_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                body.city.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ],
+            body.isp.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        )
+    {
+        return Ok(joined);
+    }
+
+    // 3. 最终回退 ipwho.is（HTTPS）
+    if let Ok(resp) = client.get(format!("https://ipwho.is/{ip_str}")).send().await
+        && let Ok(bytes) = resp.bytes().await
+        && let Ok(body) = serde_json::from_slice::<IpWhoisResponse>(&bytes)
+        && body.success == Some(true)
+        && let Some(joined) = join_location_parts(
+            [
+                body.country.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                body.region.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                body.city.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ],
+            body.connection
+                .as_ref()
+                .and_then(|c| c.isp.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+    {
+        return Ok(joined);
+    }
+
+    Err("在线接口未能查询到该 IP 的归属地（请检查网络或稍后重试）".to_owned())
+}
+
+/// 单个本地 IP 数据库的查询结果明细。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoSingleDbResult {
+    /// 数据库是否已加载
+    pub loaded: bool,
+    /// 查询到的归属地结果（未加载或未命中时为空字符串）
+    pub result: String,
+    /// 原始未格式化数据（如有）
+    pub raw: String,
+}
+
+/// 本地三个 IP 数据库（ip2region.xdb / GeoLite2 mmdb / QQ 纯真 qqwry.dat）独立查询汇总结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoLocalDetailResult {
+    pub ip: String,
+    pub ip2region: GeoSingleDbResult,
+    pub mmdb: GeoSingleDbResult,
+    pub qqwry: GeoSingleDbResult,
+    pub geoip_dir: String,
+}
+
+/// Tauri 命令：同时查询本地 3 个 IP 数据库（ip2region.xdb / GeoLite2 mmdb / qqwry.dat）并返回各自结果明细。
+/// @author Silence
+/// @created 2026-12-08
+#[tauri::command]
+pub fn geo_lookup_all_local(ip: String) -> GeoLocalDetailResult {
+    let (primary_dir, search_dirs) = resolve_geoip_dirs();
+    let mut cache = global_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.refresh(&search_dirs);
+
+    let parsed = parse_normalized_ip(&ip);
+    let ip_display = parsed.map(|p| p.to_string()).unwrap_or_else(|| ip.trim().to_owned());
+
+    let (xdb_raw, xdb_fmt) = match parsed {
+        Some(IpAddr::V4(v4)) => {
+            let raw = cache.xdb.as_ref().and_then(|db| db.search_v4(v4));
+            let fmt = raw.as_deref().and_then(format_xdb_region);
+            (raw.unwrap_or_default(), fmt.unwrap_or_default())
+        }
+        _ => (String::new(), String::new()),
+    };
+
+    let mmdb_fmt = parsed
+        .and_then(|addr| cache.lookup_mmdb(addr))
+        .unwrap_or_default();
+
+    let qqwry_fmt = match parsed {
+        Some(IpAddr::V4(v4)) => cache
+            .qqwry
+            .as_ref()
+            .and_then(|db| db.search_v4(v4))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+
+    GeoLocalDetailResult {
+        ip: ip_display,
+        ip2region: GeoSingleDbResult {
+            loaded: cache.xdb.is_some(),
+            result: xdb_fmt,
+            raw: xdb_raw,
+        },
+        mmdb: GeoSingleDbResult {
+            loaded: cache.mmdb.is_some(),
+            result: mmdb_fmt,
+            raw: String::new(),
+        },
+        qqwry: GeoSingleDbResult {
+            loaded: cache.qqwry.is_some(),
+            result: qqwry_fmt,
+            raw: String::new(),
+        },
+        geoip_dir: primary_dir.display().to_string(),
+    }
+}
+
+/// Tauri 命令：使用系统默认浏览器打开指定的外部 HTTP/HTTPS 链接（用于在线 IP 归属地页面查询）。
+/// @author Silence
+/// @created 2026-12-08
+#[tauri::command]
+pub fn geo_open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("仅支持打开 http:// 或 https:// 链接".to_owned());
+    }
+    crate::reveal::open_url(trimmed).map_err(|error| error.to_string())
+}
+
+/// Tauri 命令：弹出系统原生「另存为」对话框让用户自选路径导出文本/CSV 文件，返回实际保存路径（取消返回 None）。
+/// @author Silence
+/// @created 2026-12-08
+#[tauri::command]
+pub async fn geo_export_text_file(
+    app: tauri::AppHandle,
+    default_name: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("导出 IP 提取记录")
+        .set_file_name(&default_name)
+        .add_filter("CSV 表格文件", &["csv"])
+        .add_filter("文本文件", &["txt"])
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let Some(file_path) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|error| format!("无法解析保存路径：{error}"))?;
+    fs::write(&path, content.as_bytes()).map_err(|error| format!("写入文件失败：{error}"))?;
+    Ok(Some(path.display().to_string()))
 }
 
 /// Tauri 命令：读取全部手动维护的 IP 归属地备注映射。
@@ -496,7 +899,10 @@ fn join_location_parts<const N: usize>(parts: [Option<&str>; N], isp: Option<&st
     }
 }
 
-/// 解析 GeoIP 数据库搜索目录：环境变量优先，其次 `<config_dir>/geoip`，并兼容 `<config_dir>` 根目录。
+/// 解析 GeoIP 数据库搜索目录：
+/// 1. 环境变量 `SEVENSHELL_GEOIP_DIR`（最高优先级）
+/// 2. 软件可执行文件所在目录：`<exe_dir>/geoip` 与 `<exe_dir>`（方便绿色便携部署，直接放在软件目录下即可生效）
+/// 3. 应用配置目录：`<config_dir>/geoip` 与 `<config_dir>`（兼容默认 AppData 配置目录）
 /// @author Silence
 /// @created 2026-12-07
 fn resolve_geoip_dirs() -> (PathBuf, Vec<PathBuf>) {
@@ -506,6 +912,13 @@ fn resolve_geoip_dirs() -> (PathBuf, Vec<PathBuf>) {
         if !path.as_os_str().is_empty() {
             dirs.push(path);
         }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        dirs.push(exe_dir.join("geoip"));
+        dirs.push(exe_dir.to_path_buf());
     }
 
     if let Some(config_dir) = sevenshell_platform::paths::config_dir() {
@@ -538,6 +951,38 @@ fn find_first_existing(dirs: &[PathBuf], filenames: &[&str]) -> Option<PathBuf> 
 fn read_u32_le(buffer: &[u8], offset: usize) -> Option<u32> {
     let bytes: [u8; 4] = buffer.get(offset..offset + 4)?.try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
+}
+
+/// 清洗并拼接 QQ 纯真数据库返回的国家与地区字段（剔除 `CZ88.NET` 占位符）。
+/// @author Silence
+/// @created 2026-12-07
+fn format_qqwry_location(country: &str, area: &str) -> Option<String> {
+    let clean = |s: &str| -> Option<String> {
+        let trimmed = s.replace("CZ88.NET", "").trim().to_owned();
+        if trimmed.is_empty() || trimmed == "未知" {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+    let c = clean(country);
+    let a = clean(area);
+    match (c, a) {
+        (Some(c), Some(a)) if c != a => Some(format!("{c} {a}")),
+        (Some(c), _) => Some(c),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+/// 从字节切片指定偏移处按小端序读取 24 位无符号整数（纯真数据库专用偏移指针）。
+/// @author Silence
+/// @created 2026-12-07
+fn read_u24_le(buffer: &[u8], offset: usize) -> Option<usize> {
+    let b0 = *buffer.get(offset)? as usize;
+    let b1 = *buffer.get(offset + 1)? as usize;
+    let b2 = *buffer.get(offset + 2)? as usize;
+    Some(b0 | (b1 << 8) | (b2 << 16))
 }
 
 /// 从字节切片指定偏移处按小端序读取 u16。
@@ -626,5 +1071,44 @@ mod tests {
         assert_eq!(normalize_remark_key("180.142.71.1/16").as_deref(), Some("180.142.71.1/16"));
         assert_eq!(normalize_remark_key("180.142.71.255-180.142.71.1"), None);
         assert_eq!(normalize_remark_key("180.142.71.1/33"), None);
+    }
+
+    /// 构造一个最小合法的 QQ 纯真数据库字节流（包含 `8.8.8.0 - 8.8.8.255` 记录）。
+    /// @author Silence
+    /// @created 2026-12-07
+    fn build_minimal_qqwry(country: &str, area: &str) -> Vec<u8> {
+        let mut buf = vec![0u8; 8];
+        let record_offset = buf.len();
+        let end_ip = u32::from(Ipv4Addr::new(8, 8, 8, 255));
+        buf.extend_from_slice(&end_ip.to_le_bytes());
+        let (c_bytes, _, _) = GBK.encode(country);
+        buf.extend_from_slice(&c_bytes);
+        buf.push(0);
+        let (a_bytes, _, _) = GBK.encode(area);
+        buf.extend_from_slice(&a_bytes);
+        buf.push(0);
+
+        let index_offset = buf.len();
+        let start_ip = u32::from(Ipv4Addr::new(8, 8, 8, 0));
+        buf.extend_from_slice(&start_ip.to_le_bytes());
+        buf.push((record_offset & 0xFF) as u8);
+        buf.push(((record_offset >> 8) & 0xFF) as u8);
+        buf.push(((record_offset >> 16) & 0xFF) as u8);
+
+        buf[0..4].copy_from_slice(&(index_offset as u32).to_le_bytes());
+        buf[4..8].copy_from_slice(&(index_offset as u32).to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn falls_back_to_qqwry_when_primary_databases_miss() {
+        let qqwry = QqwrySearcher::from_bytes(build_minimal_qqwry("美国", "Google DNS CZ88.NET")).expect("valid qqwry");
+        let cache = GeoDatabaseCache {
+            qqwry: Some(qqwry),
+            ..Default::default()
+        };
+
+        assert_eq!(lookup_one(&cache, "8.8.8.8").as_deref(), Some("美国 Google DNS"));
+        assert_eq!(lookup_one(&cache, "1.1.1.1"), None);
     }
 }

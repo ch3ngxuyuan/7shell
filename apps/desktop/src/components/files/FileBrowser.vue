@@ -21,6 +21,7 @@ import {
   Columns3,
   Download,
   Ellipsis,
+  ExternalLink,
   FilePlus,
   ClipboardPaste,
   FolderPlus,
@@ -117,15 +118,25 @@ const props = withDefaults(
     protocol?: Protocol;
     packedTransfers?: boolean;
     panelPlacement?: TerminalPanelPlacement;
+    // [custom] 是否在工具栏右侧显示关闭文件面板按钮（终端下方停靠时开启）
+    closable?: boolean;
+    // [custom] 是否显示弹出为系统级外部独立窗口按钮
+    detachable?: boolean;
   }>(),
   {
     protocol: "ssh",
     packedTransfers: true,
+    closable: false,
+    detachable: false,
   },
 );
 
 const emit = defineEmits<{
   choosePanelPlacement: [placement: TerminalPanelPlacement];
+  // [custom] 关闭停靠在终端下方的文件管理面板
+  close: [];
+  // [custom] 弹出文件管理面板为独立窗口
+  detach: [];
 }>();
 
 /**
@@ -2027,6 +2038,30 @@ function openAreaMenu(event: MouseEvent): void {
           class="ml-auto size-6"
           @choose-files="emit('choosePanelPlacement', $event)"
         />
+        <!-- [custom] 弹出文件管理为系统级外部独立窗口 -->
+        <button
+          v-if="props.detachable"
+          type="button"
+          class="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          :class="props.panelPlacement ? '' : 'ml-auto'"
+          title="弹出为独立窗口"
+          aria-label="弹出为独立窗口"
+          @click="emit('detach')"
+        >
+          <ExternalLink :size="12" />
+        </button>
+        <!-- [custom] 终端停靠文件面板直接关闭按钮 -->
+        <button
+          v-if="props.closable"
+          type="button"
+          class="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          :class="props.panelPlacement || props.detachable ? '' : 'ml-auto'"
+          :title="t('terminal.panel.close')"
+          :aria-label="t('terminal.panel.close')"
+          @click="emit('close')"
+        >
+          <X :size="12" />
+        </button>
       </div>
 
       <div

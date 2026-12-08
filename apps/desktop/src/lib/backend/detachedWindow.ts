@@ -12,7 +12,14 @@ import { backend } from "./api";
 import { invoke } from "./ipc";
 
 /** 支持弹出为系统级外部独立窗口的视图类型。 */
-export type DetachedViewKind = "ip-extractor" | "connections" | "security" | "commands" | "terminal" | "web-logs";
+export type DetachedViewKind =
+  | "ip-extractor"
+  | "connections"
+  | "security"
+  | "commands"
+  | "terminal"
+  | "web-logs"
+  | "files";
 
 /** 打开系统级外部独立窗口的入参。 */
 export interface DetachedWindowRequest {

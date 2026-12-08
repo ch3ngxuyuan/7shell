@@ -382,8 +382,9 @@ watch(
       >
         <thead :class="TABLE.page.head">
           <tr :class="TABLE.page.headRow">
-            <th class="relative w-[var(--col-pid)] text-center" :class="TABLE.page.headCell">
-              <span class="flex items-center justify-center gap-1">
+            <!-- [custom] PID 列左对齐 -->
+            <th class="relative w-[var(--col-pid)] text-left" :class="TABLE.page.headCell">
+              <span class="flex items-center justify-start gap-1">
                 <input
                   type="checkbox"
                   class="size-3 cursor-pointer accent-primary"
@@ -501,7 +502,8 @@ watch(
             @keydown.enter.prevent="open(row.sample.pid, row.sample.name)"
             @keydown.space.prevent="open(row.sample.pid, row.sample.name)"
           >
-            <td class="text-right font-mono" :class="TABLE.page.cell">
+            <!-- [custom] PID 列左对齐 -->
+            <td class="text-left font-mono" :class="TABLE.page.cell">
               <span class="inline-flex items-center gap-1.5">
                 <input
                   v-if="row.sample.pid > 1"

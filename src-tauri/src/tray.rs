@@ -207,6 +207,7 @@ pub fn reveal(app: &AppHandle) {
 /// shell tears down what it holds on the way out.
 pub fn quit(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
+        app.exit(0);
         return;
     };
 
@@ -220,10 +221,29 @@ pub fn quit(app: &AppHandle) {
         return;
     }
 
+    // [custom] 托盘退出时直接批准退出、销毁所有窗口并强制退出进程，避免隐藏态 WebView2 吞掉关闭事件导致进程残留
+    force_exit_app(app);
+}
+
+/// 销毁全部 Webview 窗口并干净退出应用进程，附带超时兜底防止 WebView2 渲染子进程残留。
+/// @author Silence
+/// @created 2026-12-08
+pub fn force_exit_app(app: &AppHandle) {
     if let Some(state) = app.try_state::<ShellState>() {
         state.approve_quit();
     }
-    let _ = window.close();
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_visible(false);
+    }
+    for (_, win) in app.webview_windows() {
+        let _ = win.destroy();
+    }
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        std::process::exit(0);
+    });
+    app_handle.exit(0);
 }
 
 #[cfg(test)]

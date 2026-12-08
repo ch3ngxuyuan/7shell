@@ -26,6 +26,23 @@ const ALERT_THRESHOLDS_STORAGE_KEY = "sevenshell:custom:monitor-alert-thresholds
 const DISKS_EXPANDED_STORAGE_KEY = "sevenshell:custom:monitor-disks-expanded:v1";
 const HIDE_ENDPOINT_STORAGE_KEY = "sevenshell:custom:hide-session-endpoint:v1";
 const HIGHLIGHT_BLACKLIST_RED_KEY = "sevenshell:custom:highlight-blacklisted-ip-red:v1";
+const IP_LOOKUP_URL_STORAGE_KEY = "sevenshell:custom:ip-lookup-url-template:v1";
+/** 默认在线 IP 归属地浏览器查询链接模板（`{ip}` 会被替换为目标 IP）。 */
+export const DEFAULT_IP_LOOKUP_URL_TEMPLATE = "https://www.ip138.com/iplookup.php?ip={ip}";
+
+/**
+ * 读取在线 IP 归属地浏览器查询链接模板。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function loadIpLookupUrlTemplate(): string {
+  try {
+    const raw = window.localStorage.getItem(IP_LOOKUP_URL_STORAGE_KEY)?.trim();
+    return raw || DEFAULT_IP_LOOKUP_URL_TEMPLATE;
+  } catch {
+    return DEFAULT_IP_LOOKUP_URL_TEMPLATE;
+  }
+}
 
 /**
  * 读取是否开启“已拉黑 IP 在各页面红色高亮显示”开关（默认开启）。
@@ -147,10 +164,42 @@ const defaultBandwidthMbps = ref<number | null>(loadDefaultBandwidth());
 const chartMode = ref<NetworkChartMode>(loadChartMode());
 const alertThresholds = reactive<ResourceAlertThresholds>(loadAlertThresholds());
 const disksExpanded = ref<boolean>(loadDisksExpanded());
+const COMMANDS_DOCKED_STORAGE_KEY = "sevenshell:custom:commands-docked-bottom:v1";
+
+/**
+ * 读取常用命令面板是否固定停靠在主窗口底部。
+ * @author Silence
+ * @created 2026-12-08
+ */
+function loadCommandsDockedBottom(): boolean {
+  try {
+    return window.localStorage.getItem(COMMANDS_DOCKED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 const hideSessionEndpoint = ref<boolean>(loadHideSessionEndpoint());
 const highlightBlacklistedIpRed = ref<boolean>(loadHighlightBlacklistedRed());
+const ipLookupUrlTemplate = ref<string>(loadIpLookupUrlTemplate());
+/** 常用命令面板是否固定停靠在主窗口底部。 */
+const commandsDockedBottom = ref<boolean>(loadCommandsDockedBottom());
 /** 一次性信号：从监控面板「设置」按钮跳转时直接定位到「其他设置」分区。 */
 const pendingOpenOtherSettings = ref(false);
+
+/**
+ * 根据当前配置的在线 IP 查询 URL 模板构造完整浏览器访问链接。
+ * @author Silence
+ * @created 2026-12-08
+ */
+export function buildIpLookupUrl(ip: string): string {
+  const encoded = encodeURIComponent(ip.trim());
+  const tpl = ipLookupUrlTemplate.value.trim() || DEFAULT_IP_LOOKUP_URL_TEMPLATE;
+  if (tpl.includes("{ip}")) {
+    return tpl.replaceAll("{ip}", encoded);
+  }
+  return `${tpl}${encoded}`;
+}
 
 /**
  * 标记下次打开设置页时直接跳转到「其他设置」分区。
@@ -402,12 +451,43 @@ export function useHostBandwidth() {
     }
   }
 
+  /**
+   * 设置或恢复在线 IP 浏览器查询链接模板（为空时自动恢复默认 ip138 模板）。
+   * @author Silence
+   * @created 2026-12-08
+   */
+  function setIpLookupUrlTemplate(template: string): void {
+    const next = template.trim() || DEFAULT_IP_LOOKUP_URL_TEMPLATE;
+    ipLookupUrlTemplate.value = next;
+    try {
+      window.localStorage.setItem(IP_LOOKUP_URL_STORAGE_KEY, next);
+    } catch {
+      // 忽略存储异常
+    }
+  }
+
+  /**
+   * 切换或设置常用命令面板底部固定状态并持久化。
+   * @author Silence
+   * @created 2026-12-08
+   */
+  function setCommandsDockedBottom(docked: boolean): void {
+    commandsDockedBottom.value = docked;
+    try {
+      window.localStorage.setItem(COMMANDS_DOCKED_STORAGE_KEY, docked ? "1" : "0");
+    } catch {
+      // 忽略存储异常
+    }
+  }
+
   return {
     chartMode,
     alertThresholds,
     disksExpanded,
     hideSessionEndpoint,
     highlightBlacklistedIpRed,
+    ipLookupUrlTemplate,
+    commandsDockedBottom,
     defaultBandwidthMbps,
     pendingOpenOtherSettings,
     getBandwidthMbps,
@@ -418,5 +498,7 @@ export function useHostBandwidth() {
     toggleDisksExpanded,
     setHideSessionEndpoint,
     setHighlightBlacklistedIpRed,
+    setIpLookupUrlTemplate,
+    setCommandsDockedBottom,
   };
 }

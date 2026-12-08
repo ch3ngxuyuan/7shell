@@ -49,8 +49,11 @@ futures-util = { workspace = true }
 # A portable copy replaces itself from its release archive rather than running an installer.
 url = { workspace = true }
 zip = { workspace = true }
-# 本地离线 GeoLite2 `.mmdb` 解析（与 `ip2region.xdb` 双库互补查询 IP 归属地）。
+# 本地离线 GeoLite2 `.mmdb` 解析（与 `ip2region.xdb`、`qqwry.dat` 三库互补查询 IP 归属地）。
 maxminddb = "0.24"
+# [custom] 纯真 IP 数据库 GBK 解码与在线归属地接口查询
+encoding_rs = { workspace = true }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

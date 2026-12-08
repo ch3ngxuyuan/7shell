@@ -28,6 +28,7 @@ import {
 import { computed, ref, watch } from "vue";
 
 import IpRemarkModal from "@/components/inspect/IpRemarkModal.vue";
+import Select, { type SelectOption } from "@/components/ui/Select.vue";
 import {
   type BlacklistSnapshot,
   type FirewallStatus,
@@ -628,13 +629,19 @@ watch(
           class="w-56 rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs focus:outline-none"
           @keydown.enter.prevent="openFirewallPort"
         />
-        <select
-          v-model="portProtocol"
-          class="rounded-md border border-border bg-background px-2 py-1 font-mono text-xs focus:outline-none"
-        >
-          <option value="tcp">tcp</option>
-          <option value="udp">udp</option>
-        </select>
+        <Select
+          :model-value="portProtocol"
+          :options="
+            [
+              { value: 'tcp', label: 'tcp' },
+              { value: 'udp', label: 'udp' },
+            ] as readonly SelectOption[]
+          "
+          size="compact"
+          aria-label="放行端口协议"
+          trigger-class="h-[26px] min-w-16 font-mono text-xs"
+          @update:model-value="portProtocol = $event as 'tcp' | 'udp'"
+        />
         <button
           type="button"
           class="flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
@@ -758,28 +765,32 @@ watch(
           封禁 IP
         </button>
 
-        <select
-          class="ml-auto rounded-md border border-border bg-background px-2 py-1 text-xs focus:outline-none"
-          :value="blacklistSortBy ? `${blacklistSortBy}:${blacklistSortDir}` : 'default'"
-          @change="
+        <Select
+          :model-value="blacklistSortBy ? `${blacklistSortBy}:${blacklistSortDir}` : 'default'"
+          :options="
+            [
+              { value: 'default', label: '排序：默认顺序' },
+              { value: 'ip:asc', label: '排序：按 IP 升序' },
+              { value: 'ip:desc', label: '排序：按 IP 降序' },
+              { value: 'location:asc', label: '排序：按归属地升序' },
+              { value: 'location:desc', label: '排序：按归属地降序' },
+            ] as readonly SelectOption[]
+          "
+          size="compact"
+          aria-label="黑名单排序"
+          trigger-class="ml-auto h-[26px] min-w-36 text-xs"
+          @update:model-value="
             (() => {
-              const val = ($event.target as HTMLSelectElement).value;
-              if (val === 'default') {
+              if ($event === 'default') {
                 blacklistSortBy = null;
               } else {
-                const [col, dir] = val.split(':') as ['ip' | 'location', 'asc' | 'desc'];
+                const [col, dir] = $event.split(':') as ['ip' | 'location', 'asc' | 'desc'];
                 blacklistSortBy = col;
                 blacklistSortDir = dir;
               }
             })()
           "
-        >
-          <option value="default">排序：默认顺序</option>
-          <option value="ip:asc">排序：按 IP 升序</option>
-          <option value="ip:desc">排序：按 IP 降序</option>
-          <option value="location:asc">排序：按归属地升序</option>
-          <option value="location:desc">排序：按归属地降序</option>
-        </select>
+        />
 
         <div class="relative flex w-56 items-center">
           <Search :size="12" class="pointer-events-none absolute left-2 text-muted-foreground" />
@@ -933,14 +944,20 @@ watch(
     <!-- 4. 用户登录历史记录 -->
     <div v-else class="flex min-h-0 flex-1 flex-col gap-2">
       <div class="flex shrink-0 flex-wrap items-center gap-1.5">
-        <select
-          v-model="historyKind"
-          class="rounded-md border border-border bg-background px-2 py-1 text-xs focus:outline-none"
-        >
-          <option value="all">全部记录（{{ history.logins.length + history.failures.length }}）</option>
-          <option value="success">成功登录（{{ history.logins.length }}）</option>
-          <option value="failed">失败登录（{{ history.failures.length }}）</option>
-        </select>
+        <Select
+          :model-value="historyKind"
+          :options="
+            [
+              { value: 'all', label: `全部记录（${history.logins.length + history.failures.length}）` },
+              { value: 'success', label: `成功登录（${history.logins.length}）` },
+              { value: 'failed', label: `失败登录（${history.failures.length}）` },
+            ] as readonly SelectOption[]
+          "
+          size="compact"
+          aria-label="登录记录类型"
+          trigger-class="h-[26px] min-w-32 text-xs"
+          @update:model-value="historyKind = $event as typeof historyKind"
+        />
 
         <div class="relative flex min-w-52 flex-1 items-center">
           <Search :size="12" class="pointer-events-none absolute left-2 text-muted-foreground" />

@@ -11,11 +11,11 @@
  */
 import { reactive, readonly } from "vue";
 
-import { geoLookupBatch, geoRemarkList, geoRemarkSet } from "@/lib/backend/ipGeo";
+import { geoLookupBatch, geoLookupOnline, geoRemarkList, geoRemarkSet } from "@/lib/backend/ipGeo";
 import { UNKNOWN } from "@/lib/monitor/format";
 import { isLocalhostAddress } from "@/lib/monitor/inspectFilters";
 
-/** 双库加载状态，用于在界面上轻量提示当前生效的本地库与存放目录。 */
+/** 离线库加载状态，用于在界面上轻量提示当前生效的本地库与存放目录。 */
 export interface GeoDatabaseStatus {
   /** 是否已向后端探测过一次状态 */
   loaded: boolean;
@@ -23,6 +23,8 @@ export interface GeoDatabaseStatus {
   hasXdb: boolean;
   /** 是否已加载 `.mmdb` */
   hasMmdb: boolean;
+  /** 是否已加载 QQ 纯真数据库 `qqwry.dat` */
+  hasQqwry: boolean;
   /** 推荐存放离线库的本地目录路径 */
   geoipDir: string;
 }
@@ -35,11 +37,12 @@ const remarks = reactive<Record<string, string>>({});
 let remarksLoaded = false;
 /** 正在查询中的 IP 集合，用于渲染加载态并防止并发重复请求。 */
 const inflight = reactive<Record<string, true>>({});
-/** 双库加载状态（模块级共享）。 */
+/** 离线库加载状态（模块级共享）。 */
 const status = reactive<GeoDatabaseStatus>({
   loaded: false,
   hasXdb: false,
   hasMmdb: false,
+  hasQqwry: false,
   geoipDir: "",
 });
 
@@ -91,7 +94,7 @@ export function localIpLabel(raw: string): string | null {
  * @created 2026-12-07
  */
 async function lookup(ips: readonly string[]): Promise<void> {
-  const allowRetryEmpty = !status.hasXdb && !status.hasMmdb;
+  const allowRetryEmpty = !status.hasXdb && !status.hasMmdb && !status.hasQqwry;
   const toFetch: string[] = [];
   const seen = new Set<string>();
 
@@ -146,6 +149,7 @@ async function lookup(ips: readonly string[]): Promise<void> {
     status.loaded = true;
     status.hasXdb = response.hasXdb;
     status.hasMmdb = response.hasMmdb;
+    status.hasQqwry = Boolean(response.hasQqwry);
     status.geoipDir = response.geoipDir;
 
     for (const ip of toFetch) {
@@ -157,6 +161,38 @@ async function lookup(ips: readonly string[]): Promise<void> {
     for (const ip of toFetch) {
       delete inflight[ip];
     }
+  }
+}
+
+/**
+ * 通过在线接口实时查询单个 IP 的归属地并写入共享缓存（用于本地离线库未命中或右键手动查归属地）。
+ * @author Silence
+ * @created 2026-12-07
+ */
+async function lookupOnline(raw: string): Promise<string> {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("无效的 IP 地址");
+  }
+  const local = localIpLabel(trimmed);
+  if (local !== null) {
+    cache[trimmed] = local;
+    return local;
+  }
+  inflight[trimmed] = true;
+  try {
+    const result = (await geoLookupOnline(trimmed)).trim();
+    if (!result) {
+      throw new Error("在线接口未返回归属地");
+    }
+    cache[trimmed] = result;
+    const normalized = normalizeIp(trimmed);
+    if (normalized) {
+      cache[normalized] = result;
+    }
+    return result;
+  } finally {
+    delete inflight[trimmed];
   }
 }
 
@@ -326,17 +362,19 @@ export function resetIpGeoCacheForTest(): void {
   status.loaded = false;
   status.hasXdb = false;
   status.hasMmdb = false;
+  status.hasQqwry = false;
   status.geoipDir = "";
 }
 
 /**
- * 获取 IP 归属地批量查询与手动备注组合式工具。
+ * 获取 IP 归属地批量查询、在线接口查询与手动备注组合式工具。
  * @author Silence
  * @created 2026-12-07
  */
 export function useIpGeo() {
   return {
     lookup,
+    lookupOnline,
     locationOf,
     remarkOf,
     hasRemark,

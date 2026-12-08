@@ -48,6 +48,7 @@ import { UNKNOWN } from "@/lib/monitor/format";
 import { type SortDirection, startsDescending } from "@/lib/sort";
 import { TABLE, rowClass } from "@/lib/table";
 import {
+  type ConnectionSortKey,
   collectConnectionStates,
   collectProtocols,
   createConnectionFilter,
@@ -55,6 +56,7 @@ import {
   describeSocketState,
   filterConnections,
   filterListeners,
+  sortConnections,
 } from "@/lib/monitor/inspectFilters";
 import { useHostBandwidth } from "@/lib/monitor/bandwidthConfig";
 import { useIpGeo } from "@/lib/monitor/ipGeo";
@@ -74,7 +76,7 @@ const { t, locale } = useI18n();
 const monitor = useMonitorStore();
 const { openMenu } = useContextMenu();
 const { lookup: lookupIpGeo, locationOf, remarkOf, hasRemark, setRemark, geoStatus } = useIpGeo();
-const { highlightBlacklistedIpRed } = useHostBandwidth();
+const { highlightBlacklistedIpRed, hideSessionEndpoint } = useHostBandwidth();
 // [custom] 连接表 IP 手动备注弹窗、Web 请求追踪弹窗、黑名单状态与拉黑/解封二次确认弹窗
 const remarkTargetIp = ref<string | null>(null);
 const webLogTargetIp = ref<string | null>(null);
@@ -205,6 +207,65 @@ const {
 // 监听端口过滤条件与对应连接过滤条件
 const listenerFilter = ref(createListenerFilter());
 const connectionFilter = ref(createConnectionFilter());
+// [custom] 网络连接列表排序状态（支持按对端 IP、接收流量排序）
+const connSort = ref<ConnectionSortKey | null>(null);
+const connDescending = ref(false);
+
+/**
+ * [custom] 切换网络连接列表排序列与升降序。
+ * @author Silence
+ * @created 2026-12-07
+ */
+function orderConnectionsBy(key: ConnectionSortKey, first: SortDirection): void {
+  const chosen = connSort.value === key;
+  connSort.value = key;
+  connDescending.value = chosen ? !connDescending.value : startsDescending(first);
+}
+
+/**
+ * [custom] 将当前选中端口的连接表弹出为系统级外部独立窗口：保留筛选、排序与当前快照，并关闭原连接面板。
+ * @author Silence
+ * @created 2026-12-08
+ */
+async function popOutConnectionsToWindow(): Promise<void> {
+  const target = picked.value;
+  const handle = monitor.target?.handle;
+  if (!target || !handle) return;
+  const snapKey = `${handle}-${target.protocol}-${target.port}-${Date.now()}`;
+  try {
+    window.localStorage.setItem(
+      `sevenshell:custom:detached-conn:${snapKey}`,
+      JSON.stringify({
+        filter: connectionFilter.value,
+        connSort: connSort.value,
+        connDescending: connDescending.value,
+        sockets: monitor.sockets,
+      }),
+    );
+  } catch {
+    // 忽略存储空间受限异常
+  }
+  const hostSuffix = hideSessionEndpoint.value ? "" : ` · ${monitor.target?.host ?? ""}`;
+  const opened = await openDetachedWindow({
+    kind: "connections",
+    key: `${handle}-${target.protocol}-${target.port}`,
+    title: `${target.address || "*"}:${target.port} 连接${hostSuffix}`,
+    params: {
+      handle,
+      protocol: target.protocol,
+      address: target.address,
+      port: target.port,
+      process: target.process ?? "",
+      pid: target.pid ?? "",
+      snapshotKey: snapKey,
+    },
+    width: 960,
+    height: 560,
+  });
+  if (opened) {
+    picked.value = null;
+  }
+}
 
 const allRows = computed(() =>
   sortListeners(props.live ? listenerRows(monitor.sockets) : [], sort.value, descending.value),
@@ -214,7 +275,13 @@ const rows = computed(() => filterListeners(allRows.value, listenerFilter.value)
 
 const allConnections = computed(() => (picked.value ? connectionsFor(monitor.sockets, picked.value) : []));
 const connectionStates = computed(() => collectConnectionStates(allConnections.value));
-const connections = computed(() => filterConnections(allConnections.value, connectionFilter.value, locationOf));
+const connections = computed(() =>
+  sortConnections(
+    filterConnections(allConnections.value, connectionFilter.value, locationOf),
+    connSort.value,
+    connDescending.value,
+  ),
+);
 
 const failure = computed(() => (monitor.socketFailure ? describeShellError(translate, monitor.socketFailure) : null));
 
@@ -445,7 +512,7 @@ watch(
           {{ picked.process || UNKNOWN }} · {{ t("inspect.network.connections") }}
         </span>
         <span
-          v-if="geoStatus.loaded && !geoStatus.hasXdb && !geoStatus.hasMmdb"
+          v-if="geoStatus.loaded && !geoStatus.hasXdb && !geoStatus.hasMmdb && !geoStatus.hasQqwry"
           class="shrink-0 text-[10px] text-muted-foreground/80"
           :title="geoLabels.missingTitle(geoStatus.geoipDir)"
         >
@@ -455,25 +522,7 @@ watch(
           type="button"
           class="grid size-5 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           title="弹出到软件外部独立窗口（可拖至副屏）"
-          @click="
-            picked &&
-            monitor.target?.handle &&
-            openDetachedWindow({
-              kind: 'connections',
-              key: `${monitor.target.handle}-${picked.protocol}-${picked.port}`,
-              title: `${picked.address || '*'}:${picked.port} 连接 · ${monitor.target.host}`,
-              params: {
-                handle: monitor.target.handle,
-                protocol: picked.protocol,
-                address: picked.address,
-                port: picked.port,
-                process: picked.process ?? '',
-                pid: picked.pid ?? '',
-              },
-              width: 960,
-              height: 560,
-            })
-          "
+          @click="popOutConnectionsToWindow()"
         >
           <ExternalLink :size="11" />
         </button>
@@ -524,12 +573,36 @@ watch(
         <table :class="TABLE.page.table" :aria-label="t('inspect.network.connections')">
           <thead :class="TABLE.page.head">
             <tr :class="TABLE.page.headRow">
-              <th class="w-40 text-left" :class="TABLE.page.headCell">{{ t("inspect.network.peer") }}</th>
+              <th
+                class="w-40 text-left"
+                :class="TABLE.page.headCell"
+                :aria-sort="connSort === 'peer' ? (connDescending ? 'descending' : 'ascending') : 'none'"
+              >
+                <SortHeader
+                  :label="t('inspect.network.peer')"
+                  :sorted="connSort === 'peer'"
+                  :descending="connDescending"
+                  :hint="t('inspect.network.sortBy', { column: t('inspect.network.peer') })"
+                  @sort="orderConnectionsBy('peer', 'ascending')"
+                />
+              </th>
               <th class="text-left" :class="TABLE.page.headCell">{{ geoLabels.location }}</th>
               <th class="w-24 text-right" :class="TABLE.page.headCell">{{ t("inspect.network.port") }}</th>
               <th class="w-28 text-left" :class="TABLE.page.headCell">{{ t("inspect.network.state") }}</th>
               <th class="w-24 text-right" :class="TABLE.page.headCell">{{ t("inspect.network.sent") }}</th>
-              <th class="w-24 text-right" :class="TABLE.page.headCell">{{ t("inspect.network.received") }}</th>
+              <th
+                class="w-24 text-right"
+                :class="TABLE.page.headCell"
+                :aria-sort="connSort === 'received' ? (connDescending ? 'descending' : 'ascending') : 'none'"
+              >
+                <SortHeader
+                  :label="t('inspect.network.received')"
+                  :sorted="connSort === 'received'"
+                  :descending="connDescending"
+                  :hint="t('inspect.network.sortBy', { column: t('inspect.network.received') })"
+                  @sort="orderConnectionsBy('received', 'descending')"
+                />
+              </th>
             </tr>
           </thead>
           <tbody>

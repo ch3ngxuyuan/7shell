@@ -20,6 +20,8 @@ import { usePreferencesStore } from "@/stores/preferences";
 const props = defineProps<{
   /** 共享的 SSH 终端会话 handle。 */
   handle: string;
+  /** 弹出前保存的屏幕历史快照键名（用于在独立窗口还原弹出前的终端内容）。 */
+  snapshotKey?: string;
 }>();
 
 const preferences = usePreferencesStore();
@@ -70,6 +72,20 @@ onMounted(async () => {
   fitAddon = new FitAddon();
   term.loadAddon(fitAddon);
   term.open(container);
+
+  // [custom] 回放弹出前原终端屏幕的最近历史输出，保持内容不丢失
+  if (props.snapshotKey) {
+    const storageKey = `sevenshell:custom:detached-term:${props.snapshotKey}`;
+    try {
+      const saved = window.localStorage.getItem(storageKey);
+      if (saved) {
+        term.write(saved.replace(/\r?\n/g, "\r\n"));
+        window.localStorage.removeItem(storageKey);
+      }
+    } catch {
+      // 忽略存储异常
+    }
+  }
 
   // 键盘输入实时转发到共享 SSH handle
   term.onData((data) => {

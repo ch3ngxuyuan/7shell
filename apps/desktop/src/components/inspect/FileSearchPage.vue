@@ -687,7 +687,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="contextMenu"
-        class="fixed z-50 w-44 rounded-md border border-border bg-popover p-1 text-xs shadow-xl"
+        class="fixed z-50 w-44 rounded-md border border-border bg-card p-1 text-xs text-card-foreground shadow-xl"
         :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
         @click.stop
       >
@@ -722,7 +722,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="historyMenu"
-        class="fixed z-50 w-44 rounded-md border border-border bg-popover p-1 text-xs shadow-xl"
+        class="fixed z-50 w-44 rounded-md border border-border bg-card p-1 text-xs text-card-foreground shadow-xl"
         :style="{ left: `${historyMenu.x}px`, top: `${historyMenu.y}px` }"
         @click.stop
       >

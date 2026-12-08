@@ -264,6 +264,53 @@ export const useFilesStore = defineStore("files", () => {
     return browsers.value[handle] ?? null;
   }
 
+  /**
+   * [custom] 在系统级外部独立窗口中接管一个已存在的后端 SFTP handle，并立即拉取原目录文件列表。
+   * @author Silence
+   * @created 2026-12-08
+   */
+  async function adoptHandle(handle: string, sessionId: string, initialPath = ""): Promise<void> {
+    if (!handle) return;
+    const startPath = initialPath.trim();
+    browsers.value[handle] = {
+      handle,
+      sessionId: sessionId || handle,
+      path: startPath,
+      home: startPath || "/",
+      shellPath: startPath || "/",
+      entries: [],
+      loading: true,
+      failure: null,
+    };
+    try {
+      const listing = await backend.files.list(handle, startPath || ".");
+      const current = browsers.value[handle];
+      if (current) {
+        current.path = listing.path;
+        current.home = current.home || listing.path;
+        current.shellPath = listing.path;
+        current.entries = [...listing.entries];
+        current.loading = false;
+        current.failure = null;
+      }
+    } catch (error) {
+      const current = browsers.value[handle];
+      if (current) {
+        current.loading = false;
+        current.failure = normalizeShellError(error, "files_list");
+      }
+    }
+  }
+
+  /**
+   * [custom] 仅从当前窗口内存中移除文件浏览器状态，不关闭后端 SFTP 会话（用于移交到外部独立窗口）。
+   * @author Silence
+   * @created 2026-12-08
+   */
+  function forgetLocal(handle: string): void {
+    delete browsers.value[handle];
+  }
+
   /** Goes to a path somebody chose. The failure from the last attempt goes with the old path. */
   /**
    * The directories inside a path, for the tree.
@@ -1003,6 +1050,8 @@ export const useFilesStore = defineStore("files", () => {
     openContainer,
     openPod,
     browser,
+    adoptHandle,
+    forgetLocal,
     directories,
     uploadDropped,
     uploadFromClipboard,
